@@ -1,5 +1,15 @@
 #!/usr/bin/env bash
 # Integration tests: run the CLI end to end in an isolated HOME with a stub agent.
+#
+# Each `# ---` block is one scenario and starts with fresh_home, so scenarios
+# cannot leak state into each other. The CLI is always invoked as a separate
+# process ("$J" ...), exactly as a user or the timer would, so these tests
+# cover argument parsing, exit codes, file layout and JSON output together.
+# The stub agent (`cat {prompt_file} > {output_file}`) makes the review note
+# contain the prompt itself; because the prompt ends with one `## <Advisor>`
+# section per advisor, the note comes out correctly structured without any
+# real model. Scenarios that need to inspect what was sent use an "echo"
+# agent and grep the note for a marker string.
 cd "$(dirname "$0")" && source ./lib.sh
 mkdir -p "$ROOT/tests/.tmp"
 

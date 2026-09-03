@@ -1,36 +1,79 @@
 #!/usr/bin/env bash
-# journal - omajournal CLI (Phase 1).
+# =============================================================================
+# journal - the omajournal CLI (Phase 1), annotated edition.
 #
-# Bash + jq, no build step, one file. Sections:
+# This branch carries the same code as the main branch with comments added
+# for learning. Comments explain three things: WHAT a line does when the bash
+# is non-obvious, WHY a design choice was made, and WHERE the choice is
+# debatable (marked "TRADE-OFF"). docs/design-review.md collects the trade-offs
+# with concrete alternatives.
+#
+# Reading order for the code: sections 1-6 below, top to bottom. Each command
+# the user types maps to one cmd_* function in section 4, 5 or 6; main() at the
+# very bottom dispatches to them.
+#
 #   1. paths and helpers        4. entries (open/new/list/show)
 #   2. config (TOML)            5. reviews (advisors, schedules, agent run)
 #   3. frontmatter and headings 6. git, setup, hint, main
 #
-# Writes only inside $CONFIG_DIR, $STATE_DIR and <journal_dir>, except for
-# `journal setup`, which writes the PATH symlink and systemd user units and says so.
-# Sourcing this file (instead of executing it) loads the functions without running
-# anything; the test suite does that.
+# Two rules the whole file obeys:
+#   - Write only inside $CONFIG_DIR, $STATE_DIR and <journal_dir>. The single
+#     exception is `journal setup` (PATH symlink + systemd units), which prints
+#     every path it touches.
+#   - Everything is a file. No daemon, no database, no hidden state; anything
+#     under $STATE_DIR could be deleted and the tool would still work (it would
+#     merely forget when reviews last ran).
+#
+# Why one file: Omarchy installs a plugin by `git clone` and has no build hook.
+# A single bash file needs no compiler, is editable in place, and can be
+# sourced by tests (see the very last line).
+# =============================================================================
 
+# `set -e`: exit on any command that fails (unless it is in a condition).
+# `set -u`: referencing an unset variable is an error, which catches typos.
+# `set -o pipefail`: a pipeline fails if ANY stage fails, not just the last.
+# Together they make bash behave more like a "real" language. Costs: every
+# command that may legitimately fail needs `|| true` or an explicit `rc=$?`.
 set -euo pipefail
 
 VERSION="0.1.0"
+
+# Resolve where this script really lives, following symlinks. `journal setup`
+# symlinks ~/.local/bin/journal to this file, so ${BASH_SOURCE[0]} would be
+# the symlink; `readlink -f` gives the real path so we can find ../defaults.
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 PLUGIN_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
+
+# XDG base directories with the standard fallbacks. The OMAJOURNAL_* overrides
+# exist for tests and for running two configs side by side.
+# `${VAR:-default}` = "VAR if set and non-empty, else default".
 CONFIG_DIR="${OMAJOURNAL_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/omajournal}"
 STATE_DIR="${OMAJOURNAL_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/omajournal}"
-AGENT_TIMEOUT="${OMAJOURNAL_AGENT_TIMEOUT:-600}"
+AGENT_TIMEOUT="${OMAJOURNAL_AGENT_TIMEOUT:-600}"   # seconds; spec says 10 minutes
 
+# Associative arrays (bash 4+). CFG holds config.toml flattened to
+# "section.key" -> value; SCH holds the currently loaded schedule the same way.
+# `declare -A` is required; without it `CFG[git.enabled]` would be an indexed
+# array with an arithmetic index and silently break.
 declare -A CFG=()
 declare -A SCH=()
-JOURNAL_DIR=""
+JOURNAL_DIR=""    # filled by load_config from CFG[journal_dir]
 
 # ---------------------------------------------------------------- 1. helpers
 
+# Exit-code vocabulary (documented in README): 1 = error, 2 = refused (nothing
+# to do). Callers and scripts can tell "you asked for something impossible"
+# from "there was nothing to review" without parsing text.
 die()    { echo "journal: $*" >&2; exit 1; }
 refuse() { echo "journal: $*" >&2; exit 2; }
 warn()   { echo "journal: $*" >&2; }
+
+# One line per action in log.txt. Privacy rule: never log prompt or output
+# text here, only timestamps, names and exit codes.
 log()    { mkdir -p "$STATE_DIR"; printf '%s %s\n' "$(now_iso)" "$*" >>"$STATE_DIR/log.txt"; }
 
+# Desktop notification, best effort. `|| true` because a missing D-Bus session
+# (timer runs, ssh) must never turn a successful review into a failure.
 notify() { # title body
   [[ "${CFG[reviews.notify]:-true}" == "true" ]] || return 0
   if command -v notify-send >/dev/null 2>&1; then
@@ -38,59 +81,99 @@ notify() { # title body
   fi
 }
 
+# "Can I ask the user a question?" True when stdin is a terminal OR /dev/tty
+# can be opened (stdin might be a pipe while a terminal is still attached).
+# From a Hyprland keybind neither holds, so prompts are skipped there.
+# `{ : </dev/tty; }` is the idiom for "try to open it, do nothing else".
 has_tty() { [[ -t 0 || -r /dev/tty ]] && { : </dev/tty; } 2>/dev/null; }
 
+# Every "what time is it" goes through now_iso so tests can pin the clock with
+# OMAJOURNAL_NOW. `date -d` re-renders the given instant in the local timezone,
+# which is why tests see 07:15 for an input of 09:15+02:00 in a UTC container.
+# TRADE-OFF: rendering in local time is right for a journal, but it means the
+# recorded last_run offset follows the machine, not the input.
 now_iso() {
   if [[ -n "${OMAJOURNAL_NOW:-}" ]]; then date -d "$OMAJOURNAL_NOW" +%Y-%m-%dT%H:%M:%S%:z
   else date +%Y-%m-%dT%H:%M:%S%:z; fi
 }
-today()  { date -d "$(now_iso)" +%F; }
+today()  { date -d "$(now_iso)" +%F; }      # %F = YYYY-MM-DD
 now_hm() { date -d "$(now_iso)" +%H:%M; }
 
+# Validate a date twice: the regex rejects "2026-9-3" style, and `date -d`
+# rejects impossible dates like 2026-02-30.
 valid_date() { [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && date -d "$1" +%F >/dev/null 2>&1; }
+
+# Date arithmetic is done in UTC (-u) on plain dates so daylight-saving
+# switches cannot make "1 day" come out as 23 or 25 hours and shift the date.
 date_add()   { date -u -d "$1 $2 days" +%F; }              # date_add 2026-09-03 -6
-date_of()    { date -d "$1" +%F; }                          # ISO timestamp -> date
+date_of()    { date -d "$1" +%F; }                          # ISO timestamp -> local date
 days_between() {                                            # a b -> whole days from a to b
   local a b
-  a=$(date -u -d "$(date_of "$1")" +%s)
+  a=$(date -u -d "$(date_of "$1")" +%s)   # seconds since epoch at UTC midnight
   b=$(date -u -d "$(date_of "$2")" +%s)
-  echo $(( (b - a) / 86400 ))
+  echo $(( (b - a) / 86400 ))             # integer division: whole days
 }
 
+# "~/Journal" in config.toml must become "$HOME/Journal". Bash only expands ~
+# in unquoted source code, never inside a variable, so do it by hand.
 expand_home() { local p="$1"; [[ "$p" == "~"* ]] && p="$HOME${p#\~}"; printf '%s' "$p"; }
+
+# Strip leading and trailing whitespace using only parameter expansion (no
+# fork). `${s%%[![:space:]]*}` is "everything from the first non-space to the
+# end", so removing it with `${s#...}` leaves the leading spaces gone. The
+# second line mirrors it for the tail. Ugly but fast, and it runs a lot.
 trim() { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"; printf '%s' "$s"; }
 is_json_flag() { [[ "$1" == "--json" ]]; }
 
 # ---------------------------------------------------------------- 2. config
 
-# toml_value RAW -> plain value. Quoted strings lose quotes, arrays become
-# space-separated, bare values lose trailing comments.
+# A deliberately small TOML reader. It understands exactly what config.toml
+# and schedules/*.toml use: `key = value` lines, [section] and [a.b] headers,
+# quoted strings, bare numbers/booleans, one-line arrays of strings, and `#`
+# comments. It does NOT understand escapes inside strings, multi-line
+# strings, inline tables or dotted keys. TRADE-OFF: a full parser (or
+# switching the config to JSON) would be more robust but the config is flat
+# by design and this keeps zero dependencies beyond jq.
+
+# toml_value RAW -> plain value.
 toml_value() {
   local v="$1" arr
   if [[ "$v" == \"* ]]; then
+    # Quoted string: drop the opening quote, then cut at the next quote. A
+    # `#` inside the quotes is therefore kept (see the unit test).
     v="${v#\"}"; v="${v%%\"*}"
   elif [[ "$v" == \[* ]]; then
+    # Array: strip brackets and quotes, turn commas into spaces, then let
+    # `read -a` collapse whitespace. Arrays become space-separated words,
+    # which is enough because advisor ids never contain spaces.
     v="${v#\[}"; v="${v%%\]*}"; v="${v//\"/}"; v="${v//,/ }"
     read -ra arr <<<"$v"; v="${arr[*]-}"
   else
+    # Bare value: everything up to the first `#` is the value.
     v="${v%%#*}"; v=$(trim "$v")
   fi
   printf '%s' "$v"
 }
 
-# toml_parse FILE -> "section.key<TAB>value" lines (flat sections only).
+# toml_parse FILE -> "section.key<TAB>value" lines. The tab separator lets the
+# caller `IFS=$'\t' read -r k v` safely; values can contain spaces.
 toml_parse() {
   local line section="" key val
+  # `|| [[ -n "$line" ]]` makes the loop also process a last line that has no
+  # trailing newline (read returns 1 there but still fills $line).
   while IFS= read -r line || [[ -n "$line" ]]; do
     line=$(trim "$line")
     [[ -z "$line" || "$line" == \#* ]] && continue
     if [[ "$line" =~ ^\[([A-Za-z0-9_.-]+)\] ]]; then section="${BASH_REMATCH[1]}"; continue; fi
     [[ "$line" =~ ^([A-Za-z0-9_-]+)[[:space:]]*=[[:space:]]*(.*)$ ]] || continue
     key="${BASH_REMATCH[1]}"; val=$(toml_value "${BASH_REMATCH[2]}")
+    # `${section:+$section.}` expands to "section." only when section is set.
     printf '%s\t%s\n' "${section:+$section.}$key" "$val"
   done <"$1"
 }
 
+# Printed once, on the run that creates config.toml. The spec requires the
+# privacy statement to be shown on first run, not buried in the README.
 privacy_notice() {
   cat >&2 <<EOF
 omajournal: first run. Created $CONFIG_DIR with default config, templates,
@@ -103,6 +186,11 @@ Run "journal hint" for the hotkey line and "journal setup" for PATH and the time
 EOF
 }
 
+# Copy shipped defaults into the config dir, but only what is missing.
+# Granularity matters: config.toml is copied per FILE, the three directories
+# per DIRECTORY. If templates were copied per file, a template the user
+# deleted would come back on the next run, which breaks "deleting one removes
+# it from journal new". Returns 1 (via $first) when this was the first run.
 ensure_defaults() {
   local first=0 d
   mkdir -p "$CONFIG_DIR" "$STATE_DIR/last-run"
@@ -115,6 +203,10 @@ ensure_defaults() {
   return $first
 }
 
+# Every command starts here (see main). Reads config.toml into CFG.
+# `< <(toml_parse ...)` is process substitution: the while loop runs in the
+# CURRENT shell so the CFG assignments persist. A pipe (`toml_parse | while`)
+# would run the loop in a subshell and lose them, a classic bash trap.
 load_config() {
   local first=0 k v
   ensure_defaults || first=1
@@ -123,6 +215,13 @@ load_config() {
   if (( first )); then privacy_notice; log "first run: created $CONFIG_DIR"; fi
 }
 
+# Does config.toml already hold this key as a quoted string? Used so that
+# `journal config set editor true` keeps `editor = "true"` (a string) instead
+# of turning it into a boolean. awk gets the section and key via -v.
+# The awk idiom: track the current [section] header, and on the first matching
+# key line record whether its value starts with a quote, then `exit` so END
+# runs with found/quoted set. `exit !(found && quoted)` turns the boolean into
+# a shell exit code (0 = true).
 current_is_quoted() { # SECTION NAME -> 0 if the key exists and its value is a quoted string
   awk -v section="$1" -v name="$2" '
     /^[ \t]*\[[^]]+\]/ { hdr = $0; sub(/^[ \t]*\[/, "", hdr); sub(/\].*$/, "", hdr); cur = hdr; next }
@@ -133,20 +232,33 @@ current_is_quoted() { # SECTION NAME -> 0 if the key exists and its value is a q
 }
 
 # config_set KEY VALUE - rewrite config.toml in place, keeping comments and order.
+# Why not regenerate the file from CFG? Because that would throw away the
+# user's comments and ordering. Instead the file is streamed through awk and
+# only the one line changes. Cases handled:
+#   - key exists in the target section: replace the value, keep a trailing
+#     `# comment` (found after the closing quote, so a `#` inside the string
+#     is not mistaken for a comment);
+#   - key missing but section exists: append the key at the end of that
+#     section (i.e. just before the next header, or at EOF);
+#   - section missing: append a new header and the key at EOF;
+#   - top-level key (section == ""): the "section" is everything before the
+#     first header, so it is appended right before that header.
 config_set() {
   local key="$1" val="$2" section="" name="$1" fmt tmp
-  [[ "$key" == *.* ]] && { section="${key%.*}"; name="${key##*.}"; }
+  [[ "$key" == *.* ]] && { section="${key%.*}"; name="${key##*.}"; }   # "git.enabled" -> git / enabled
   # Keep the existing value's shape: a quoted string stays quoted even if the new
   # value looks like a number or boolean. New keys are inferred from the value.
   if current_is_quoted "$section" "$name"; then fmt="\"$val\""
   elif [[ "$val" =~ ^(true|false|-?[0-9]+(\.[0-9]+)?)$ ]]; then fmt="$val"
   else fmt="\"$val\""; fi
+  # Write to a temp file and `mv` over the original: mv is atomic on the same
+  # filesystem, so a crash mid-write can never leave a half-written config.
   tmp="$CONFIG_DIR/.config.toml.tmp"
   awk -v section="$section" -v name="$name" -v val="$fmt" '
     function emit() { print name " = " val; done = 1 }
     BEGIN { cur = ""; done = 0; seen = (section == "") }
     /^[ \t]*\[[^]]+\]/ {
-      if (!done && cur == section) emit()
+      if (!done && cur == section) emit()        # leaving the target section: append here
       hdr = $0; sub(/^[ \t]*\[/, "", hdr); sub(/\].*$/, "", hdr); cur = hdr
       if (cur == section) seen = 1
     }
@@ -174,9 +286,12 @@ cmd_config() {
   case "${1:-}" in
     get)
       [[ -n "${2:-}" ]] || die "usage: journal config get <key>"
+      # `-v "CFG[$2]"` tests whether the array element exists at all, which
+      # distinguishes "unknown key" from "key set to empty string".
       [[ -v "CFG[$2]" ]] || die "unknown config key: $2"
       printf '%s\n' "${CFG[$2]}" ;;
     set)
+      # `${3+x}` is "x if $3 is set (even to empty)", so `config set key ""` works.
       [[ -n "${2:-}" && -n "${3+x}" ]] || die "usage: journal config set <key> <value>"
       config_set "$2" "$3"
       echo "$2 = $3" ;;
@@ -186,18 +301,25 @@ cmd_config() {
 
 # ---------------------------------------------------------------- 3. frontmatter, headings
 
+# Frontmatter is the YAML-ish block between the first line `---` and the next
+# `---`. We only support `key: value` lines, which is all the entry format
+# uses. awk is used because it handles "stop at the closing ---" naturally.
+
 # fm_get FILE KEY -> value (comment stripped), empty if absent.
 fm_get() {
   awk -v key="$2" '
-    NR == 1 { if ($0 != "---") exit; next }
-    $0 == "---" { exit }
-    index($0, key ":") == 1 {
+    NR == 1 { if ($0 != "---") exit; next }      # no frontmatter at all: nothing to find
+    $0 == "---" { exit }                          # closing fence
+    index($0, key ":") == 1 {                     # line starts with "key:"
       v = substr($0, length(key) + 2); sub(/[ \t]*#.*$/, "", v)
       gsub(/^[ \t]+|[ \t]+$/, "", v); print v; exit
     }' "$1"
 }
 
-# fm_json FILE -> JSON object of the frontmatter.
+# fm_json FILE -> JSON object of the frontmatter, with types: numbers become
+# numbers, true/false booleans, empty values null, the rest strings. awk emits
+# "key<TAB>value" lines; jq does the typing (`tonumber?` returns empty on
+# failure, so `// .` falls back to the string).
 fm_json() {
   awk '
     NR == 1 { if ($0 != "---") exit; next }
@@ -212,9 +334,18 @@ fm_json() {
 }
 
 fm_has() { [[ "$(head -n1 "$1" 2>/dev/null)" == "---" ]]; }
+# The privacy switch. Only the literal `true` counts; anything else (missing,
+# "yes", "True") is not private. Being strict here errs on the side of... the
+# less safe side. TRADE-OFF: see design review; the argument for strictness is
+# that the value is written by the template and by users who read the comment.
 is_private() { [[ -f "$1" && "$(fm_get "$1" private)" == "true" ]]; }
 
 # parse_heading LINE -> "HH:MM<TAB>template<TAB>name" or return 1.
+# This regex IS the entry format. `## 17:40 interaction @Sanne de Vries`:
+#   group 1 = 17:40, group 2 = interaction, group 4 = "Sanne de Vries".
+# `(.+)` is greedy and would keep trailing spaces, hence the trim.
+# Anything that does not match this exact shape is body text, which is what
+# lets users write `## Ideas` inside an entry without confusing the parser.
 parse_heading() {
   local name=""
   [[ "$1" =~ ^##[[:space:]]+([0-9]{2}:[0-9]{2})[[:space:]]+([A-Za-z0-9_-]+)([[:space:]]+@(.+))?$ ]] || return 1
@@ -222,9 +353,20 @@ parse_heading() {
   printf '%s\t%s\t%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "$name"
 }
 
+# One file per day: <journal_dir>/YYYY/MM/YYYY-MM-DD.md. `${1:0:4}` is
+# substring(offset 0, length 4). The year/month directories keep any single
+# directory small and make `ls` useful.
 entry_path() { printf '%s/%s/%s/%s.md' "$JOURNAL_DIR" "${1:0:4}" "${1:5:2}" "$1"; }
 
 # file_entries FILE -> records "time<US>template<US>name<US>body<RS>" (US=\x1f, RS=\x1e).
+# A state machine over the lines of one day file:
+#   - skip the frontmatter block (in_fm),
+#   - on a heading, flush the previous entry and start a new one,
+#   - otherwise accumulate body text (only after the first heading; text
+#     before any heading is ignored).
+# Output uses the ASCII "unit separator" and "record separator" control
+# characters because bodies contain newlines AND tabs AND anything else a
+# human might type; \x1e/\x1f are the two bytes nobody types.
 file_entries() {
   local line in_fm=0 started=0 t="" tpl="" nm="" body="" parsed
   local first=1
@@ -239,9 +381,17 @@ file_entries() {
   done <"$1"
   if (( started )); then printf '%s\x1f%s\x1f%s\x1f%s\x1e' "$t" "$tpl" "$nm" "$(trim_blank "$body")"; fi
 }
+# Remove leading and trailing blank lines. The first sed is the classic
+# "delete trailing blank lines" loop (accumulate blank lines in a buffer,
+# drop them at EOF); the second deletes everything up to the first non-blank.
 trim_blank() { printf '%s' "$1" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}' | sed -e '/./,$!d'; }
 
 # entry_json DATE FILE PRIVATE -> one JSON object per entry (compact lines).
+# Reads the \x1e-separated records (`read -d $'\x1e'`), then splits fields on
+# \x1f. `read` cannot split a multi-line body on \x1f directly (it stops at
+# newlines), so newlines are swapped for \x01 first and swapped back after.
+# jq builds the object so quoting/escaping is always correct; never build
+# JSON with printf.
 entry_json() {
   local date="$1" file="$2" priv="$3" rec t tpl nm body
   while IFS= read -r -d $'\x1e' rec; do
@@ -256,9 +406,16 @@ entry_json() {
 
 # ---------------------------------------------------------------- 4. entries
 
+# Templates are plain Markdown with three placeholders. A template MAY start
+# with its own frontmatter block; if so that block becomes the day's
+# frontmatter on the first entry of the day (daily.md does this to add
+# mood/sleep/private), and only the part after it is the section body.
 render_template() { # FILE DATE TIME NAME -> body (frontmatter stripped) with placeholders filled
   local f="$1" out
+  # awk: skip line 1 (`---`), skip until the closing `---`, print the rest.
   if fm_has "$f"; then out=$(awk 'NR==1{next} f{print;next} $0=="---"{f=1}' "$f"); else out=$(cat "$f"); fi
+  # `${var//pattern/replacement}` replaces ALL occurrences. Braces are escaped
+  # because `{` is special in bash patterns.
   out="${out//\{\{date\}\}/$2}"; out="${out//\{\{time\}\}/$3}"; out="${out//\{\{name\}\}/$4}"
   printf '%s\n' "$out"
 }
@@ -270,22 +427,34 @@ render_frontmatter() { # TEMPLATE_FILE DATE -> frontmatter block
     out="${out//\{\{date\}\}/$2}"
     printf '%s\n' "$out"
   else
+    # Templates without frontmatter still get the minimum: the date and the
+    # privacy switch, so `private: true` is always one edit away.
     printf -- '---\ndate: %s\nprivate: false\n---\n' "$2"
   fi
 }
 
+# The core write of the whole tool: create the day file if needed, append one
+# `## HH:MM template [@Name]` section. Appending (`>>`) rather than rewriting
+# means an entry can never clobber what the user typed earlier that day.
 append_entry() { # DATE TEMPLATE NAME TIME -> path
   local date="$1" tpl="$2" name="$3" time="$4" tfile file heading
   tfile="$CONFIG_DIR/templates/$tpl.md"
+  # The template list is the directory listing; a deleted template is simply
+  # unknown. `template_names | tr` turns the list into one line for the message.
   [[ -f "$tfile" ]] || die "no template '$tpl' (have: $(template_names | tr '\n' ' '))"
   file=$(entry_path "$date")
   mkdir -p "$(dirname "$file")"
   [[ -f "$file" ]] || render_frontmatter "$tfile" "$date" >"$file"
   heading="## $time $tpl"; [[ -n "$name" ]] && heading+=" @$name"
+  # `{ ...; } >>file` groups the two writes into one append.
   { printf '\n%s\n' "$heading"; render_template "$tfile" "$date" "$time" "$name"; } >>"$file"
   printf '%s\n' "$file"
 }
 
+# The configured editor string may contain arguments ("code --wait"), so it is
+# word-split into an array with `read -ra`. We wait for the editor to exit;
+# for Omawrite that is when the window closes, which is exactly when a git
+# commit makes sense. Fallback chain: config editor -> $EDITOR -> vi.
 launch_editor() { # FILE
   local ed="${CFG[editor]:-omawrite}" parts
   read -ra parts <<<"$ed"
@@ -296,6 +465,15 @@ launch_editor() { # FILE
   "${parts[@]}" "$1"
 }
 
+# `journal open`: the hotkey command. Order of operations is deliberate:
+#   1. append the section FIRST so the file exists even if the editor fails,
+#   2. run catch-up reviews (they may ask a question, so do it before the GUI
+#      steals focus),
+#   3. launch the editor and wait,
+#   4. commit.
+# The hand-rolled argument loop is the standard bash pattern: `shift 2` for
+# options with values, `shift` for flags. `${2:?msg}` aborts with msg when
+# the value is missing.
 cmd_open() {
   local tpl="${CFG[default_template]:-daily}" date="" name="" file time
   while (( $# )); do
@@ -310,6 +488,8 @@ cmd_open() {
   [[ -z "$date" ]] && date=$(today)
   valid_date "$date" || die "invalid date '$date' (want YYYY-MM-DD)"
   if [[ "$tpl" == "interaction" && -z "$name" ]]; then
+    # Only the interaction template needs a name. Ask on the terminal if there
+    # is one; from a keybind there is not, and we fail rather than guess.
     if has_tty; then read -r -p "Interaction with whom? @" name </dev/tty; fi
     [[ -n "$name" ]] || die "interaction needs --name (or a terminal to ask)"
   fi
@@ -322,11 +502,18 @@ cmd_open() {
   printf '%s\n' "$file"
 }
 
+# `journal new T` is sugar for `open --template T`. Rejecting a leading `-`
+# catches `journal new --name X` (template forgotten).
 cmd_new() {
   local tpl="${1:-}"; [[ -n "$tpl" && "$tpl" != -* ]] || die "usage: journal new <template> [--name N]"
   shift; cmd_open --template "$tpl" "$@"
 }
 
+# All day files, sorted, optionally within [FROM, TO]. `-prune` stops find
+# from descending into reviews/, so review notes are never mistaken for
+# entries. Date filtering is a plain string comparison, which works because
+# YYYY-MM-DD sorts lexically. The sentinel defaults ("0000-00-00",
+# "9999-99-99") avoid special-casing "no bound".
 entry_files() { # [FROM] [TO] -> sorted list of day files within range
   local from="${1:-0000-00-00}" to="${2:-9999-99-99}" f d
   [[ -d "$JOURNAL_DIR" ]] || return 0
@@ -338,6 +525,13 @@ entry_files() { # [FROM] [TO] -> sorted list of day files within range
       done
 }
 
+# `journal list`. Filters are applied per entry after JSON conversion, so the
+# JSON and text outputs are guaranteed to agree. TRADE-OFF: this calls jq
+# three times per entry just to read fields back; fine for a personal journal
+# (hundreds of entries), wasteful at thousands. The design review has a
+# single-pass alternative.
+# `${with,,}` lower-cases a string (bash 4); the match is case-insensitive
+# substring so `--with sanne` finds "Sanne de Vries".
 cmd_list() {
   local from="" to="" with="" tpl="" json=0 f d priv rec t tp nm body lw
   while (( $# )); do
@@ -353,6 +547,8 @@ cmd_list() {
   [[ -z "$from" ]] || valid_date "$from" || die "invalid --from"
   [[ -z "$to" ]] || valid_date "$to" || die "invalid --to"
   lw="${with,,}"
+  # The whole loop is one command group whose output is piped to jq -s
+  # ("slurp": collect the stream of objects into one array) or passed through.
   {
     while IFS= read -r f; do
       d=$(basename "$f" .md)
@@ -368,6 +564,8 @@ cmd_list() {
   } | { if (( json )); then jq -s '.'; else cat; fi; }
 }
 
+# `journal show DATE`: text mode is literally `cat`, honouring "readable
+# without this tool". JSON mode nests frontmatter and entries.
 cmd_show() {
   local date="${1:-}" json=0 f priv
   [[ -n "$date" && "$date" != --json ]] || die "usage: journal show <date> [--json]"
@@ -387,6 +585,9 @@ cmd_show() {
 
 # ---------------------------------------------------------------- 5. reviews
 
+# "The list is whatever files exist": these three are the only source of
+# truth for what templates/advisors/schedules exist. `xargs -rn1 basename`
+# runs basename once per path (-n1) and not at all for empty input (-r).
 template_names() { ls "$CONFIG_DIR/templates"/*.md 2>/dev/null | xargs -rn1 basename | sed 's/\.md$//'; }
 advisor_ids()    { ls "$CONFIG_DIR/advisors"/*.md 2>/dev/null | xargs -rn1 basename | sed 's/\.md$//'; }
 schedule_names() { ls "$CONFIG_DIR/schedules"/*.toml 2>/dev/null | xargs -rn1 basename | sed 's/\.toml$//'; }
@@ -401,9 +602,14 @@ cmd_templates() {
   else template_names; fi
 }
 
+# An advisor has an id (file stem, used in schedules) and a display name
+# (frontmatter `name`, used as the `## heading` in prompts and notes). The
+# name falls back to the id so a bare prompt file with no frontmatter works.
 advisor_name()  { local n; n=$(fm_get "$CONFIG_DIR/advisors/$1.md" name); printf '%s' "${n:-$1}"; }
 advisor_words() { fm_get "$CONFIG_DIR/advisors/$1.md" words; }
-advisor_enabled() { [[ "$(fm_get "$CONFIG_DIR/advisors/$1.md" enabled)" != "false" ]]; }
+advisor_enabled() { [[ "$(fm_get "$CONFIG_DIR/advisors/$1.md" enabled)" != "false" ]]; }   # absent = enabled
+# The prompt body: everything after the frontmatter, or the whole file if
+# there is none (line 1 is printed in that case, hence the `print; f=1`).
 advisor_body()  { awk 'NR==1{ if ($0!="---") {print; f=1}; next } f{print;next} $0=="---"{f=1}' "$CONFIG_DIR/advisors/$1.md"; }
 
 cmd_advisors() {
@@ -424,6 +630,9 @@ cmd_advisors() {
   fi
 }
 
+# Load one schedule file into the SCH array and validate the two integers
+# everything else depends on. `SCH=()` empties the array but keeps its
+# associative attribute.
 schedule_load() { # NAME -> fills SCH
   local f="$CONFIG_DIR/schedules/$1.toml" k v
   [[ -f "$f" ]] || die "no schedule '$1' (have: $(schedule_names | tr '\n' ' '))"
@@ -433,8 +642,16 @@ schedule_load() { # NAME -> fills SCH
   [[ "${SCH[cadence_days]:-}" =~ ^[0-9]+$ ]] || die "schedule $1: cadence_days must be an integer"
 }
 
+# The only persistent state: one file per schedule holding the ISO timestamp
+# of the last SUCCESSFUL run. Missing file = never ran. `|| true` because a
+# missing file is the normal first-time case, not an error.
 last_run() { cat "$STATE_DIR/last-run/$1.txt" 2>/dev/null || true; }
 
+# The cadence rule, kept as a pure function so it can be unit-tested:
+# due when never run, or when at least cadence_days whole days have passed
+# since the DATE (not the time) of the last run. Comparing dates rather than
+# timestamps means a review at 09:00 Monday is due again at 00:00 the next
+# Monday, whatever the timer's exact minute.
 # is_due LAST_RUN_ISO CADENCE_DAYS NOW_DATE -> 0 if due
 is_due() {
   local last="$1" cadence="$2" now="$3"
@@ -442,6 +659,10 @@ is_due() {
   (( $(days_between "$last" "$now") >= cadence ))
 }
 
+# Catch-up policy as a pure function (also unit-tested): given the config
+# mode, whether the schedule is due, and whether we can ask, decide
+# prompt / run / skip. Note the consequence: with mode "prompt" and no TTY
+# (a Hyprland keybind) the answer is always skip. TRADE-OFF: see design review.
 # catch_up_decision MODE DUE(0/1) HAS_TTY(0/1) -> prompt | run | skip
 catch_up_decision() {
   local mode="$1" due="$2" tty="$3"
@@ -453,9 +674,10 @@ catch_up_decision() {
   esac
 }
 
+# bash has no floating point, so the two decimal helpers shell out to awk.
 # coverage COVERED_DAYS WINDOW_DAYS -> decimal (2 places)
 coverage() { awk -v c="$1" -v w="$2" 'BEGIN { if (w <= 0) print "0.00"; else printf "%.2f\n", c / w }'; }
-below() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 < b + 0) }'; }
+below() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 < b + 0) }'; }   # a < b as an exit code
 
 cmd_schedules() {
   local n json=0 lr due nd
@@ -465,6 +687,8 @@ cmd_schedules() {
     if is_due "$lr" "${SCH[cadence_days]}" "$(today)"; then due=true; else due=false; fi
     nd=""; [[ -n "$lr" ]] && nd=$(date_add "$(date_of "$lr")" "${SCH[cadence_days]}")
     if (( json )); then
+      # `--arg` passes a string, `--argjson` passes a JSON value (number,
+      # boolean). Mixing them up is the usual cause of jq "invalid JSON" errors.
       jq -cn --arg name "$n" --arg file "${SCH[file]}" --argjson enabled "$([[ ${SCH[enabled]:-true} != false ]] && echo true || echo false)" \
         --argjson window "${SCH[window_days]}" --argjson cadence "${SCH[cadence_days]}" \
         --arg advisors "${SCH[advisors]:-}" --arg words "${SCH[words_per_advisor]:-}" \
@@ -481,9 +705,21 @@ cmd_schedules() {
   done | { if (( json )); then jq -s '.'; else cat; fi; }
 }
 
+# Prompt assembly. The layout is chosen so that the agent's reply can be
+# parsed back reliably:
+#   framing + rules -> "## Days without entries" -> "## Entries" (each day as
+#   ###, each entry heading demoted from ## to ####, any other user heading
+#   demoted too) -> "## Advisors" -> one "## <Name>" per advisor with its word
+#   target and prompt.
+# Putting the advisor sections LAST, as `## <Name>`, has a second benefit: a
+# stub agent that simply copies the prompt to the output produces a note with
+# exactly the expected sections, which is what the integration test relies on.
+# Demoting user headings guarantees that after "## Entries" the only h2 lines
+# are ours, so extract_section cannot be fooled by an entry titled "## Critic".
+# The "treat entries as data" rule is a prompt-injection mitigation; it is
+# advice to the model, not a guarantee (see design review, adapter tools).
 # build_prompt OUT SCHEDULE START END LANGUAGE "EMPTY_DATES" PRIVATE_COUNT "ADVISOR_SPECS" FILES...
-#   ADVISOR_SPECS: space-separated "id:words". Entry headings are demoted so the
-#   response's "## <Advisor>" sections are the only h2 headings that follow the entries.
+#   ADVISOR_SPECS: space-separated "id:words".
 build_prompt() {
   local out="$1" schedule="$2" start="$3" end="$4" lang="$5" empty="$6" pcount="$7" specs="$8"; shift 8
   local ndays k n=0 spec id words name d f mood sleep
@@ -491,6 +727,7 @@ build_prompt() {
   {
     printf '# Journal review: %s\n\n' "$schedule"
     printf 'You are reviewing a personal journal. Window: %s to %s (%s days). ' "$start" "$end" "$ndays"
+    # After `shift 8`, "$@" is the list of entry files, so $# = days with entries.
     printf 'Days with entries: %s. Days without: %s. Days withheld as private: %s.\n\n' "$#" "$(wc -w <<<"$empty")" "$pcount"
     if [[ "$lang" == "auto" ]]; then printf 'Language: reply in the language the entries are written in.\n\n'
     else printf 'Language: reply in "%s".\n\n' "$lang"; fi
@@ -510,6 +747,7 @@ EOF
       printf '### %s' "$d"
       [[ -n "$mood$sleep" ]] && printf ' (%s%s)' "${mood:+mood $mood}" "${sleep:+${mood:+, }sleep $sleep}"
       printf '\n\n'
+      # awk: skip frontmatter; prefix every heading with two more `#`.
       awk 'NR==1 && $0=="---" {fm=1; next} fm { if ($0=="---") fm=0; next }
            /^#/ { print "##" $0; next } { print }' "$f"
       printf '\n'
@@ -524,6 +762,10 @@ EOF
   } >"$out"
 }
 
+# Pull one advisor's section out of the agent's reply. Accepts `## Name` or
+# `# Name`, case-insensitive, ignoring a trailing "(...)" and any *_` emphasis,
+# because models decorate headings in slightly different ways. The section
+# ends at the next h1/h2 or EOF. Returns 1 if the heading is not present.
 # extract_section FILE NAME -> body of "## NAME" (or "# NAME") up to the next h1/h2, or return 1
 extract_section() {
   awk -v name="$2" '
@@ -537,6 +779,14 @@ extract_section() {
     END { exit !found }' "$1"
 }
 
+# Run the configured adapter. The command template is a shell snippet from
+# config.toml with two placeholders; `printf '%q'` shell-quotes the paths so a
+# space in $HOME cannot break the command. It runs via `bash -c` inside the
+# per-run scratch directory (so an agent that inspects its cwd sees only the
+# prompt and output files, never the journal), under `timeout` (-k 10: send
+# KILL ten seconds after TERM if it ignores TERM).
+# Because of `set -e`, the failure is captured with `|| rc=$?` rather than
+# letting the script exit; the caller decides what a failure means.
 run_agent() { # AGENT PROMPT_FILE OUTPUT_FILE RUNDIR -> exit code of the command
   local agent="$1" cmd rc=0 pf of
   cmd="${CFG[agents.$agent.command]:-}"
@@ -547,6 +797,14 @@ run_agent() { # AGENT PROMPT_FILE OUTPUT_FILE RUNDIR -> exit code of the command
   return $rc
 }
 
+# The review pipeline, step by step as in the spec:
+#   1. window -> 2. collect entries (skip private, count empties) -> 3. refuse
+#   if none -> 4. coverage warning -> 5. advisor specs with word targets ->
+#   6. prompt -> 7. agent -> 8. parse sections, write note -> 9. last-run,
+#   log, notify.
+# MODE decides the window: "now"/"due" use the schedule's window_days ending
+# today; "catchup" starts at the last run instead, so a missed span is covered
+# in one go (spec: "one catch-up run per schedule, not one per missed interval").
 # run_review NAME MODE(now|due|catchup) -> 0 ok, 2 refused, 1 error
 run_review() {
   local name="$1" mode="$2" start end lr d f files=() empty=() pcount=0 ndays cov
@@ -554,11 +812,13 @@ run_review() {
   schedule_load "$name"
   [[ "${SCH[enabled]:-true}" != "false" ]] || { warn "schedule '$name' is disabled"; return 2; }
   lr=$(last_run "$name"); end=$(today)
-  start=$(date_add "$end" "-$(( SCH[window_days] - 1 ))")
+  start=$(date_add "$end" "-$(( SCH[window_days] - 1 ))")   # 7-day window = today and 6 days back
   if [[ "$mode" == "catchup" && -n "$lr" ]]; then start=$(date_of "$lr"); fi
-  [[ "$start" > "$end" ]] && start="$end"
+  [[ "$start" > "$end" ]] && start="$end"    # string compare works for ISO dates
   ndays=$(( $(days_between "$start" "$end") + 1 ))
 
+  # Walk the window day by day. Three buckets: reviewable files, private days
+  # (counted, never read further), empty days (listed in the prompt).
   d="$start"
   while [[ ! "$d" > "$end" ]]; do
     f=$(entry_path "$d")
@@ -572,11 +832,17 @@ run_review() {
     warn "no entries between $start and $end (private days: $pcount); nothing to review"
     return 2
   fi
+  # TRADE-OFF: private days count as "covered" (the user did write) even though
+  # their content is withheld. The alternative, counting them as gaps, would
+  # nag people for keeping things private.
   cov=$(coverage $(( ${#files[@]} + pcount )) "$ndays")
   if below "$cov" "${CFG[reviews.min_coverage]:-0.30}"; then
     warn "low coverage: entries on $(( ${#files[@]} + pcount )) of $ndays days ($cov < ${CFG[reviews.min_coverage]:-0.30}); continuing"
   fi
 
+  # Word-target precedence: advisor's own `words` > schedule's
+  # words_per_advisor > config default. TRADE-OFF: one could argue the
+  # schedule (per run) should beat the advisor (per prompt); see design review.
   for id in ${SCH[advisors]:-}; do
     [[ -f "$CONFIG_DIR/advisors/$id.md" ]] || { warn "schedule $name: advisor '$id' not found, skipping"; continue; }
     advisor_enabled "$id" || continue
@@ -585,13 +851,21 @@ run_review() {
   done
   [[ -n "$(trim "$specs")" ]] || die "schedule $name has no enabled advisors"
 
+  # A fresh 0700 scratch directory per run holds the prompt and the reply.
+  # It is deleted at the end of the run, success or failure, so prompts and
+  # outputs never linger on disk (privacy rule). $$ is our PID, which keeps
+  # two simultaneous runs apart.
   agent="${OMAJOURNAL_AGENT:-${CFG[agent.default]:-claude}}"
   rundir="$STATE_DIR/run/$name-$(date -d "$(now_iso)" +%Y%m%d%H%M%S)-$$"
   mkdir -p "$rundir"; chmod 700 "$rundir"
   pf="$rundir/prompt.md"; of="$rundir/output.md"
+  # `${empty[*]-}`: join the array with spaces; the `-` avoids a set -u error
+  # when the array is empty (older bash treats an empty array as unset).
   build_prompt "$pf" "$name" "$start" "$end" "${CFG[language]:-auto}" "${empty[*]-}" "$pcount" "$specs" "${files[@]}"
   echo "journal: running review '$name' with agent '$agent' over $start..$end (${#files[@]} days)..." >&2
   rc=0; run_agent "$agent" "$pf" "$of" "$rundir" || rc=$?
+  # "Non-zero exit -> log, notify failure, no partial note." An empty output
+  # file counts as failure too: a note with only placeholders helps nobody.
   if (( rc != 0 )) || [[ ! -s "$of" ]]; then
     log "review $name agent=$agent exit=$rc window=$start..$end FAILED"
     rm -rf "$rundir"
@@ -600,10 +874,14 @@ run_review() {
     return 1
   fi
 
+  # Assemble the note in a variable first, then write it in one go, so the
+  # file never exists half-written.
   ts=$(now_iso)
   advisors_json=$(for s in $specs; do printf '%s\n' "${s%%:*}"; done | jq -R . | jq -sc '.')
   note=$(printf -- '---\nschedule: %s\nwindow_start: %s\nwindow_end: %s\nadvisors: %s\ngenerated_at: %s\n---\n\n' \
     "$name" "$start" "$end" "$(jq -r 'join(", ") | "[" + . + "]"' <<<"$advisors_json")" "$ts")
+  # `$(...)` strips trailing newlines, which ate the blank line after the
+  # closing `---`; put it back explicitly.
   note+=$'\n'
   for s in $specs; do
     id="${s%%:*}"
@@ -611,11 +889,15 @@ run_review() {
     else body="_(no output from the agent for this advisor)_"; fi
     note+=$'\n'"## $(advisor_name "$id")"$'\n\n'"$(trim_blank "$body")"$'\n'
   done
+  # Nothing recognisable at all: keep the raw text rather than lose it.
   if (( ! found )); then note+=$'\n'"## Unstructured output"$'\n\n'"$(cat "$of")"$'\n'; fi
   rm -rf "$rundir"
 
   if [[ "${CFG[reviews.write_entry]:-true}" != "false" ]]; then
     mkdir -p "$JOURNAL_DIR/reviews"
+    # TRADE-OFF: the filename is <window_end>-<schedule>, so a second `--now`
+    # run on the same day overwrites the first. Simple and predictable, but
+    # not append-only like entries are.
     f="$JOURNAL_DIR/reviews/$end-$name.md"
     printf '%s' "$note" >"$f"
     echo "$f"
@@ -623,12 +905,23 @@ run_review() {
   else
     printf '%s' "$note"
   fi
+  # last-run is written only after everything succeeded, so a failed run
+  # leaves the schedule due and it will be retried next time.
   printf '%s\n' "$ts" >"$STATE_DIR/last-run/$name.txt"
   log "review $name agent=$agent exit=0 window=$start..$end days=${#files[@]} coverage=$cov"
   notify "Journal review ready" "$name: $start to $end"
   return 0
 }
 
+# `journal review <name> [--now]` and `journal review --due` (the timer).
+# Semantics: without --now a named schedule runs only if due (so a cron-like
+# caller can call it blindly); --now forces it. --due walks every enabled
+# schedule.
+# Bash subtlety: `schedule_names | while ...` runs the loop in a subshell, so
+# a variable set inside it (a failure flag) would be invisible afterwards.
+# The failure is therefore signalled through a marker file in $STATE_DIR.
+# TRADE-OFF: a `for n in $(schedule_names)` loop would avoid the subshell and
+# the marker file entirely; the design review proposes exactly that.
 cmd_review() {
   local name="" now=0 due=0 n rc=0 r
   while (( $# )); do
@@ -660,6 +953,10 @@ cmd_review() {
   run_review "$name" "$([[ $now == 1 ]] && echo now || echo catchup)"
 }
 
+# Catch-up on `journal open`: for each enabled schedule that is due, apply
+# catch_up_decision. The question is read from /dev/tty rather than stdin so
+# it works even when stdin is a pipe. `|| ans=""` keeps set -e quiet if the
+# read fails (EOF).
 run_catch_up() { # CONTEXT -> runs due schedules per catch_up_on_open
   local n lr mode tty=0 decision ans
   mode="${CFG[reviews.catch_up_on_open]:-prompt}"
@@ -681,13 +978,22 @@ run_catch_up() { # CONTEXT -> runs due schedules per catch_up_on_open
 
 # ---------------------------------------------------------------- 6. git, setup, hint
 
+# Git is opt-in twice over: the config flag AND an actual repo must both be
+# present. That way `git.enabled = true` in a copied config cannot make the
+# tool start committing into a directory the user never initialised.
 git_ready() { [[ "${CFG[git.enabled]:-false}" == "true" && -d "$JOURNAL_DIR/.git" ]]; }
+# git refuses to commit without an identity. Rather than fail the save, use a
+# placeholder identity for THIS command only (-c applies to one invocation and
+# writes nothing to ~/.gitconfig, which keeps the write-roots rule intact).
 git_id() { # identity flags if the user has none configured
   if [[ -z "$(git -C "$JOURNAL_DIR" config user.email 2>/dev/null)" ]]; then
     printf -- '-c user.name=omajournal -c user.email=omajournal@localhost'
   fi
 }
 
+# "Every save is a commit." Called after the editor exits and after a review
+# note is written. `git diff --cached --quiet` exits 0 when nothing is staged,
+# so the commit is skipped if the user changed nothing.
 git_commit_if() { # MESSAGE
   git_ready || return 0
   [[ "${CFG[git.commit_on_save]:-true}" == "true" ]] || return 0
@@ -702,6 +1008,8 @@ git_commit_if() { # MESSAGE
   esac
   return 0
 }
+# A push must never hang a hotkey or the timer: 60 s cap, failure is a
+# warning, the local commit is what matters.
 git_push() { timeout 60 git -C "$JOURNAL_DIR" push -q 2>/dev/null || warn "git push failed (kept local commit)"; }
 
 cmd_git() {
@@ -709,7 +1017,7 @@ cmd_git() {
     init)
       mkdir -p "$JOURNAL_DIR"
       [[ -d "$JOURNAL_DIR/.git" ]] || git -C "$JOURNAL_DIR" init -q
-      config_set git.enabled true; CFG[git.enabled]=true
+      config_set git.enabled true; CFG[git.enabled]=true   # update the file AND this process
       git_commit_if "journal: init"
       echo "git enabled for $JOURNAL_DIR (commit_on_save=${CFG[git.commit_on_save]:-true}, push=${CFG[git.push]:-if-remote})" ;;
     status)
@@ -720,6 +1028,8 @@ cmd_git() {
   esac
 }
 
+# The spec forbids touching the user's Hyprland config; printing the line is
+# the whole feature.
 cmd_hint() {
   cat <<EOF
 Add this to ~/.config/hypr/bindings.lua (journal never edits it):
@@ -730,6 +1040,10 @@ o.bind("SUPER + SHIFT + J", "Journal", { launch = "journal open" })
 EOF
 }
 
+# The documented exception to the write-roots rule. Omarchy's plugin system
+# has no install hook and adds nothing to PATH, and systemd user units must
+# live under ~/.config/systemd/user, so someone has to write there. This
+# command does it explicitly, prints every path, and can undo itself.
 cmd_setup() {
   local uninstall=0 do_timer=1 do_path=1 bindir unitdir link
   while (( $# )); do
@@ -749,6 +1063,8 @@ cmd_setup() {
     fi
     rm -f "$unitdir/omajournal.service" "$unitdir/omajournal.timer"; echo "  removed $unitdir/omajournal.{service,timer}" >&2
     command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1 || true
+    # Only remove the symlink if it is OURS (points at this script), never a
+    # `journal` the user installed from somewhere else.
     if [[ -L "$link" && "$(readlink -f "$link")" == "$SCRIPT_PATH" ]]; then rm -f "$link"; echo "  removed $link" >&2; fi
     cat >&2 <<EOF
 Left untouched: $CONFIG_DIR, $STATE_DIR and $JOURNAL_DIR (your entries).
@@ -757,6 +1073,7 @@ EOF
     return 0
   fi
   if (( do_path )); then
+    # Skip the symlink if `journal` on PATH already resolves to this file.
     if [[ "$(readlink -f "$(command -v journal 2>/dev/null || true)" 2>/dev/null)" != "$SCRIPT_PATH" ]]; then
       mkdir -p "$bindir"; ln -sfn "$SCRIPT_PATH" "$link"; echo "  $link -> $SCRIPT_PATH" >&2
       [[ ":$PATH:" == *":$bindir:"* ]] || echo "  note: $bindir is not on your PATH" >&2
@@ -764,6 +1081,8 @@ EOF
   fi
   if (( do_timer )); then
     mkdir -p "$unitdir"
+    # The service unit needs an absolute ExecStart; substitute the real path
+    # of this script. `|` as the sed delimiter because the path contains `/`.
     sed "s|__JOURNAL_BIN__|$SCRIPT_PATH|" "$PLUGIN_DIR/systemd/omajournal.service" >"$unitdir/omajournal.service"
     cp "$PLUGIN_DIR/systemd/omajournal.timer" "$unitdir/omajournal.timer"
     echo "  $unitdir/omajournal.service, omajournal.timer (daily 09:00, Persistent=true)" >&2
@@ -796,6 +1115,10 @@ Files: $CONFIG_DIR, $STATE_DIR, journal_dir from config.
 EOF
 }
 
+# Dispatcher. help/version run before load_config so they work even with a
+# broken config. Everything else gets config loaded (and defaults created on
+# first run) before it starts. `shift || true`: shift fails when there are no
+# arguments, which set -e would otherwise turn into an exit.
 main() {
   local cmd="${1:-help}"; shift || true
   case "$cmd" in
@@ -820,4 +1143,7 @@ main() {
   esac
 }
 
+# The "library or program" idiom. When the file is EXECUTED, $0 is this file
+# and main runs. When it is SOURCED (`source bin/journal` in tests), $0 is the
+# sourcing script, so nothing runs and every function above becomes callable.
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi

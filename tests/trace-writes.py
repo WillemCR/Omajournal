@@ -1,7 +1,23 @@
 #!/usr/bin/env python3
 """Post-process an `strace -f -y` log: print every absolute path the traced
 processes opened for writing, created, renamed, unlinked, linked or chmod-ed.
-Relative paths are resolved against the decoded dirfd or the tracked per-pid cwd."""
+
+Why this exists: the spec requires proof that the tool writes only inside
+three directories. strace records every filesystem syscall of every process
+(-f follows children: bash, jq, git, awk...). The catch is that many paths in
+the log are RELATIVE: `mkdir -p` creates "2026" then "09" relative to a
+directory file descriptor, and git writes ".git/objects/..." relative to its
+cwd. A naive grep would either miss those or flag them as unknown.
+
+Resolution strategy, in order:
+  1. absolute path: use as is;
+  2. `*at()` call with a decoded dirfd (strace -y prints `3</real/path>`):
+     join the relative path to that directory;
+  3. otherwise join to the process's cwd, which is tracked per pid from
+     chdir()/fchdir() calls; new pids (clone/fork return values) inherit the
+     parent's cwd, and the initial cwd is passed on the command line.
+Only calls that succeeded (return value not negative) are counted, and opens
+count only when their flags include a write or create flag."""
 import re, sys, os
 
 log, initial_cwd = sys.argv[1], sys.argv[2]

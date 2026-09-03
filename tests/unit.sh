@@ -1,5 +1,14 @@
 #!/usr/bin/env bash
 # Unit tests: source bin/journal and exercise pure functions.
+#
+# `source "$J"` loads every function without running main (see the last line
+# of bin/journal). It also turns on `set -euo pipefail`, which would abort the
+# test script on the first failing assertion; `set +e +u` switches that back
+# off so every assertion runs and gets counted.
+# These tests target the functions the spec names: heading parsing, coverage,
+# window/cadence maths, the catch-up decision, private exclusion and prompt
+# assembly. Each is a pure function taking arguments and printing a result,
+# which is what makes them testable without a journal on disk.
 cd "$(dirname "$0")" && source ./lib.sh
 mkdir -p "$ROOT/tests/.tmp"
 source "$J"; set +e +u
@@ -54,6 +63,9 @@ printf 'a = "x # not comment"  # comment\nn = 3 # c\n[s.t]\nlist = ["p", "q"]\nf
 assert_eq $'a\tx # not comment\nn\t3\ns.t.list\tp q\ns.t.flag\ttrue' "$(toml_parse "$tmp")" "toml_parse sections, arrays, comments"
 
 # --- prompt assembly with word targets
+# build_prompt reads advisor files from $CONFIG_DIR, so point CONFIG_DIR at a
+# scratch directory with two advisors: one with frontmatter (name + words) and
+# one bare prompt file, to cover both code paths in advisor_name/advisor_body.
 export CONFIG_DIR="$ROOT/tests/.tmp/cfg.$$"; mkdir -p "$CONFIG_DIR/advisors"
 printf -- '---\nname: Critic\nwords: 150\n---\nBe harsh.\n' >"$CONFIG_DIR/advisors/critic.md"
 printf -- 'No frontmatter advisor body.\n' >"$CONFIG_DIR/advisors/plain.md"

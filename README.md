@@ -1,5 +1,10 @@
 # omajournal
 
+> **Annotated branch.** This branch has the same code as `claude/beautiful-project-8hwvse`
+> with extensive comments in `bin/journal` and the tests, plus `docs/design-review.md`, a
+> second look at the design choices with concrete alternatives. Behaviour is identical;
+> `tests/run.sh` passes on both.
+
 A local-first journal for [Omarchy](https://omarchy.org) 4 "Quattro". Plain Markdown, one
 file per day, written in Omawrite, reviewed on a schedule by whatever coding agent you
 already have installed.
