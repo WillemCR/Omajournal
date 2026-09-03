@@ -4,6 +4,9 @@
 # on the user's machine. Each assertion increments PASS or FAIL and prints a
 # diagnostic on failure; `report` at the end of a script turns FAIL into the
 # exit code. tests/run.sh runs every script and ORs the results.
+# Pin the zone: the CLI renders OMAJOURNAL_NOW in local time, and the
+# expectations below are written in UTC.
+export TZ=UTC
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 J="$ROOT/bin/journal"
 PASS=0; FAIL=0
@@ -35,6 +38,10 @@ fresh_home() { # isolated HOME with config already materialised, editor stubbed,
   export HOME; HOME=$(mktemp -d "$ROOT/tests/.tmp/home.XXXXXX")
   export OMAJOURNAL_NOW="${OMAJOURNAL_NOW:-2026-09-03T09:15:00+00:00}" OMAJOURNAL_NO_EDITOR=1
   unset XDG_CONFIG_HOME XDG_STATE_HOME OMAJOURNAL_CONFIG_DIR OMAJOURNAL_STATE_DIR
+  # `systemctl --user` talks to the real user manager whatever HOME is, so the
+  # setup scenario would disable a timer the developer actually uses. Shadow it.
+  mkdir -p "$HOME/bin"; printf '#!/bin/sh\nexit 0\n' >"$HOME/bin/systemctl"; chmod +x "$HOME/bin/systemctl"
+  export PATH="$HOME/bin:$PATH"
   "$J" templates >/dev/null 2>&1
   "$J" config set editor true >/dev/null
   "$J" config set reviews.catch_up_on_open never >/dev/null

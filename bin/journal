@@ -985,7 +985,7 @@ cmd_review() {
 # a terminal nobody is watching cannot block the hotkey forever. `|| ans=""`
 # keeps set -e quiet when the read fails (EOF or timeout), which counts as "no".
 run_catch_up() { # CONTEXT -> runs due schedules per catch_up_on_open
-  local n lr mode tty=0 decision ans
+  local n lr mode tty=0 decision ans stamp
   mode="${CFG[reviews.catch_up_on_open]:-prompt}"
   [[ "$mode" == "never" ]] && return 0
   has_tty && tty=1
@@ -996,8 +996,15 @@ run_catch_up() { # CONTEXT -> runs due schedules per catch_up_on_open
     case "$decision" in
       skip) continue ;;
       notify)
-        notify "Journal review due" "'$n' is due (last run: ${lr:-never}). Run: journal review $n"
-        log "catch-up $n due, notified (no tty)"
+        # Once per schedule per day: the hotkey is pressed many times a day
+        # and the schedule stays due until it runs, so without this stamp
+        # every `journal open` would raise the same notification again.
+        stamp="$STATE_DIR/notified/$n.txt"
+        if [[ "$(cat "$stamp" 2>/dev/null)" != "$(today)" ]]; then
+          notify "Journal review due" "'$n' is due (last run: ${lr:-never}). Run: journal review $n"
+          mkdir -p "$STATE_DIR/notified"; printf '%s\n' "$(today)" >"$stamp"
+          log "catch-up $n due, notified (no tty)"
+        fi
         continue ;;
       prompt)
         read -r -t 60 -p "Review '$n' is due (last run: ${lr:-never}). Run it now? [y/N] " ans </dev/tty || ans=""

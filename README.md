@@ -89,6 +89,7 @@ documented in `docs/json.md`. `SKILL.md` tells a coding agent how to drive all o
   schedules/*.toml         # 2 shipped: weekly (7-day window, every 7), checkin (5 / 2)
 ~/.local/state/omajournal/
   last-run/<schedule>.txt  # ISO timestamp of the last successful run
+  notified/<schedule>.txt  # date of the last "review due" notification (one per day)
   log.txt                  # one line per action: timestamp, schedule, agent, exit code
 ~/Journal/                 # journal_dir, configurable
   2026/09/2026-09-03.md
@@ -148,7 +149,7 @@ none), then `reviews.default_words_per_advisor`.
 When you run `journal open` and a schedule is overdue, the CLI asks once whether to run it
 over the full missed span (`catch_up_on_open = "prompt" | "auto" | "never"`). From a
 hotkey there is no terminal to ask on, so `prompt` sends a desktop notification naming the
-command instead; `auto` runs it regardless. The timer runs due schedules without asking.
+command instead, at most once per schedule per day; `auto` runs it regardless. The timer runs due schedules without asking.
 One catch-up run per schedule, never one per missed interval.
 
 ## Privacy
@@ -222,7 +223,9 @@ The `--trace` run resolves every `openat`/`mkdir`/`rename`/`unlink`/`symlink`/`c
 (relative paths resolved against the decoded dirfd or the tracked per-process cwd) and
 fails if anything was written outside `~/.config/omajournal`, `~/.local/state/omajournal`
 and `journal_dir`, with `journal setup`'s two documented locations as the only allowance.
-Last run: clean, 2026-09-03.
+Last run: clean, 2026-09-03. The suite pins `TZ=UTC` and shadows `systemctl` with a no-op,
+because `systemctl --user` reaches the real user manager whatever `HOME` is; the trace
+cannot see that side effect either, so keep the stub if you touch `journal setup`.
 
 `tests/manifest.sh` mirrors the checks in Omarchy's `omarchy-plugin-validate` (required
 fields, `schemaVersion` as a number, id charset, no `omarchy.*` namespace, entry point

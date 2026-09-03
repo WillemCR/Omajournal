@@ -112,6 +112,8 @@ OMAJOURNAL_NOW=2026-09-01T08:00:00+00:00 "$J" open </dev/null >/dev/null 2>&1
 "$J" open </dev/null >/dev/null 2>&1
 assert_fail test -e "$HOME/Journal/reviews"
 assert_match 'catch-up checkin due, notified' "$(cat "$HOME/.local/state/omajournal/log.txt")" "notify path logged"
+"$J" open </dev/null >/dev/null 2>&1
+assert_eq 2 "$(grep -c 'catch-up checkin due, notified' "$HOME/.local/state/omajournal/log.txt")" "notified once per day (09-01 and 09-03), not per open"
 
 # --- review --due runs only due schedules
 fresh_home
