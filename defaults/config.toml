@@ -1,0 +1,41 @@
+# omajournal configuration. Flat name/value pairs; edit freely.
+# Reload is automatic: every `journal` command re-reads this file.
+
+journal_dir = "~/Journal"
+editor = "omawrite"            # fallback: $EDITOR, then vi
+default_template = "daily"
+language = "auto"              # "auto" = follow entry language; or "en", "nl", ...
+
+[git]
+enabled = false                # off by default; `journal git init` turns it on
+commit_on_save = true          # if enabled: commit after every editor exit
+push = "if-remote"             # "never" | "if-remote" | "always"
+
+[reviews]
+notify = true                  # desktop notification when a review lands
+write_entry = true             # write the review note into <journal_dir>/reviews/
+min_coverage = 0.30            # warn if entries cover < 30% of window days
+catch_up_on_open = "prompt"    # "prompt" | "auto" | "never"
+default_words_per_advisor = 300
+
+[agent]
+default = "claude"             # key into [agents.*]
+
+# Adapters. {prompt_file} and {output_file} are substituted with quoted paths.
+# The command runs via bash with a 10 minute timeout, cwd = a scratch dir.
+[agents.claude]
+command = "claude -p --output-format text < {prompt_file} > {output_file}"
+
+[agents.codex]
+command = "codex exec - --ephemeral --skip-git-repo-check -o {output_file} < {prompt_file} > /dev/null"
+
+[agents.opencode]
+command = "opencode run < {prompt_file} > {output_file}"
+
+# Anything else: one line, same two placeholders.
+# [agents.mine]
+# command = "my-agent --prompt {prompt_file} --out {output_file}"
+
+# Stub for testing the pipeline without an agent (copies the prompt back):
+# [agents.stub]
+# command = "cat {prompt_file} > {output_file}"

@@ -1,0 +1,6 @@
+name = "checkin"
+enabled = true
+window_days = 5        # entries covered
+cadence_days = 2       # days between runs
+advisors = ["coach"]
+words_per_advisor = 250

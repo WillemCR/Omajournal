@@ -1,0 +1,6 @@
+name = "weekly"
+enabled = true
+window_days = 7        # entries covered
+cadence_days = 7       # days between runs
+advisors = ["critic", "patterns", "summary"]
+words_per_advisor = 300

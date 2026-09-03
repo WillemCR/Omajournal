@@ -1,0 +1,7 @@
+[Unit]
+Description=omajournal: run journal reviews whose cadence has elapsed
+# `journal setup` fills in the absolute path of the journal script below.
+
+[Service]
+Type=oneshot
+ExecStart=__JOURNAL_BIN__ review --due

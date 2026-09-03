@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Post-process an `strace -f -y` log: print every absolute path the traced
+processes opened for writing, created, renamed, unlinked, linked or chmod-ed.
+Relative paths are resolved against the decoded dirfd or the tracked per-pid cwd."""
+import re, sys, os
+
+log, initial_cwd = sys.argv[1], sys.argv[2]
+cwd = {}            # pid -> cwd
+writes = set()
+line_re = re.compile(r'^(\d+)\s+(\w+)\((.*)\)\s+=\s+(-?\d+|\?)')
+str_re = re.compile(r'"((?:[^"\\]|\\.)*)"')
+fd_re = re.compile(r'(?:^|,\s*)(\d+)<([^>]*)>')
+CREATE_FLAGS = ('O_WRONLY', 'O_RDWR', 'O_CREAT', 'O_TRUNC')
+
+def cwd_of(pid): return cwd.get(pid, initial_cwd)
+def resolve(pid, args, path, argidx_hint=None):
+    if path.startswith('/'): return path
+    m = fd_re.search(args)
+    if m and 'AT_FDCWD' not in args.split('"')[0]: return os.path.join(m.group(2), path)
+    return os.path.join(cwd_of(pid), path)
+
+for line in open(log, errors='replace'):
+    m = line_re.match(line)
+    if not m: continue
+    pid, call, args, ret = m.group(1), m.group(2), m.group(3), m.group(4)
+    strs = str_re.findall(args)
+    if call in ('clone', 'clone3', 'fork', 'vfork') and ret.isdigit():
+        cwd[ret] = cwd_of(pid); continue
+    if ret.startswith('-'): continue
+    if call == 'chdir' and strs: cwd[pid] = resolve(pid, args, strs[0]); continue
+    if call == 'fchdir':
+        f = fd_re.search(args)
+        if f: cwd[pid] = f.group(2)
+        continue
+    if call in ('open', 'openat', 'openat2', 'creat'):
+        if not strs: continue
+        if call != 'creat' and not any(f in args for f in CREATE_FLAGS): continue
+        writes.add(resolve(pid, args, strs[0]))
+    elif call in ('mkdir', 'mkdirat', 'unlink', 'unlinkat', 'chmod', 'fchmodat', 'rmdir', 'truncate'):
+        if strs: writes.add(resolve(pid, args, strs[0]))
+    elif call in ('rename', 'renameat', 'renameat2'):
+        for s in strs: writes.add(resolve(pid, args, s))
+    elif call in ('symlink', 'symlinkat', 'link', 'linkat'):
+        if strs: writes.add(resolve(pid, args, strs[-1]))
+for w in sorted(writes): print(os.path.normpath(w))
