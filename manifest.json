@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "willemcr.omajournal",
+  "name": "Omajournal",
+  "version": "0.1.0",
+  "author": "Willem",
+  "description": "Local-first Markdown journal with scheduled AI reviews run by your own coding agent. Community plugin, not affiliated with omacom.",
+  "kinds": ["service"],
+  "keepLoaded": false,
+  "entryPoints": {
+    "service": "Service.qml"
+  }
+}
