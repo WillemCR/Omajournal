@@ -14,7 +14,7 @@ database. Read this before touching any of them.
   configured `journal_dir` (default `~/Journal`). Keep it that way when editing files by hand.
   The one exception is `journal setup`, which installs a PATH symlink and systemd user units.
 - Never send entries anywhere except through `journal review`, and never review a day whose
-  frontmatter says `private: true`. The CLI enforces this; do not bypass it by reading files
+  frontmatter says `private: true` (or `yes`/`on`). The CLI enforces this; do not bypass it by reading files
   yourself and pasting them into a prompt.
 - Do not modify `~/.config/hypr/bindings.lua` on the user's behalf; `journal hint` prints the
   line for them.
@@ -70,7 +70,8 @@ an optional frontmatter block becomes the day's frontmatter on the first entry o
 Advisor: `advisors/<id>.md`, frontmatter `name`, `enabled`, `words`, then the prompt body.
 
 Schedule: `schedules/<name>.toml` with `enabled`, `window_days`, `cadence_days`,
-`advisors = [...]`, `words_per_advisor`.
+`advisors = [...]`, `words_per_advisor` (beats the advisor's own `words`, which beats
+`reviews.default_words_per_advisor`).
 
 Config: `config.toml`, flat sections. Agent adapters are one-line commands with
 `{prompt_file}` and `{output_file}` placeholders; a stub for testing is

@@ -139,9 +139,13 @@ is_json_flag() { [[ "$1" == "--json" ]]; }
 toml_value() {
   local v="$1" arr
   if [[ "$v" == \"* ]]; then
-    # Quoted string: drop the opening quote, then cut at the next quote. A
-    # `#` inside the quotes is therefore kept (see the unit test).
-    v="${v#\"}"; v="${v%%\"*}"
+    # Quoted string: take everything up to the first quote that is not
+    # preceded by a backslash. The regex `(\\.|[^"\\])*` means "an escaped
+    # character, or any character that is neither a quote nor a backslash",
+    # repeated. A `#` inside the quotes is therefore kept (see the unit test).
+    # Only the two escapes TOML users actually type are decoded: \" and \\.
+    if [[ "$v" =~ ^\"((\\.|[^\"\\])*)\" ]]; then v="${BASH_REMATCH[1]}"; else v="${v#\"}"; v="${v%%\"*}"; fi
+    v="${v//\\\"/\"}"; v="${v//\\\\/\\}"
   elif [[ "$v" == \[* ]]; then
     # Array: strip brackets and quotes, turn commas into spaces, then let
     # `read -a` collapse whitespace. Arrays become space-separated words,
@@ -334,11 +338,15 @@ fm_json() {
 }
 
 fm_has() { [[ "$(head -n1 "$1" 2>/dev/null)" == "---" ]]; }
-# The privacy switch. Only the literal `true` counts; anything else (missing,
-# "yes", "True") is not private. Being strict here errs on the side of... the
-# less safe side. TRADE-OFF: see design review; the argument for strictness is
-# that the value is written by the template and by users who read the comment.
-is_private() { [[ -f "$1" && "$(fm_get "$1" private)" == "true" ]]; }
+# The privacy switch. This is the one setting where a false negative costs the
+# user something, so it is lenient on spelling: true, yes and on, in any case,
+# all mean private. Anything else (missing, "no", "1") does not.
+is_private() {
+  local v
+  [[ -f "$1" ]] || return 1
+  v=$(fm_get "$1" private); v="${v,,}"
+  [[ "$v" == "true" || "$v" == "yes" || "$v" == "on" ]]
+}
 
 # parse_heading LINE -> "HH:MM<TAB>template<TAB>name" or return 1.
 # This regex IS the entry format. `## 17:40 interaction @Sanne de Vries`:
@@ -525,15 +533,14 @@ entry_files() { # [FROM] [TO] -> sorted list of day files within range
       done
 }
 
-# `journal list`. Filters are applied per entry after JSON conversion, so the
-# JSON and text outputs are guaranteed to agree. TRADE-OFF: this calls jq
-# three times per entry just to read fields back; fine for a personal journal
-# (hundreds of entries), wasteful at thousands. The design review has a
-# single-pass alternative.
-# `${with,,}` lower-cases a string (bash 4); the match is case-insensitive
+# `journal list`. Every entry is converted to JSON once, the stream is slurped
+# into one array, and BOTH the filters and the text rendering are done by jq.
+# One jq process for the filters instead of three per entry, and the JSON and
+# text outputs cannot disagree because the text is rendered from the JSON.
+# `${with,,}` lower-cases a string (bash 4); the match is a case-insensitive
 # substring so `--with sanne` finds "Sanne de Vries".
 cmd_list() {
-  local from="" to="" with="" tpl="" json=0 f d priv rec t tp nm body lw
+  local from="" to="" with="" tpl="" json=0 f d priv lw
   while (( $# )); do
     case "$1" in
       --from) from="${2:?}"; shift 2 ;;
@@ -547,21 +554,20 @@ cmd_list() {
   [[ -z "$from" ]] || valid_date "$from" || die "invalid --from"
   [[ -z "$to" ]] || valid_date "$to" || die "invalid --to"
   lw="${with,,}"
-  # The whole loop is one command group whose output is piped to jq -s
-  # ("slurp": collect the stream of objects into one array) or passed through.
+  # The loop is one command group; its output (one JSON object per line) is
+  # piped to `jq -s` ("slurp": collect the stream into one array). `-s` on
+  # empty input yields `[]`, so an empty journal lists cleanly.
   {
     while IFS= read -r f; do
       d=$(basename "$f" .md)
       priv=false; is_private "$f" && priv=true
-      while IFS= read -r line; do
-        t=$(jq -r .time <<<"$line"); tp=$(jq -r .template <<<"$line"); nm=$(jq -r '.with // ""' <<<"$line")
-        [[ -n "$tpl" && "$tp" != "$tpl" ]] && continue
-        [[ -n "$with" && "${nm,,}" != *"$lw"* ]] && continue
-        if (( json )); then printf '%s\n' "$line"
-        else printf '%s %s %s%s%s\n' "$d" "$t" "$tp" "${nm:+ @$nm}" "$([[ $priv == true ]] && echo ' [private]')"; fi
-      done < <(entry_json "$d" "$f" "$priv")
+      entry_json "$d" "$f" "$priv"
     done < <(entry_files "$from" "$to")
-  } | { if (( json )); then jq -s '.'; else cat; fi; }
+  } | jq -s --arg tpl "$tpl" --arg with "$lw" '
+        map(select(($tpl == "" or .template == $tpl)
+               and ($with == "" or ((.with // "") | ascii_downcase | contains($with)))))' \
+    | { if (( json )); then cat
+        else jq -r '.[] | "\(.date) \(.time) \(.template)\(if .with then " @" + .with else "" end)\(if .private then " [private]" else "" end)"'; fi; }
 }
 
 # `journal show DATE`: text mode is literally `cat`, honouring "readable
@@ -661,15 +667,17 @@ is_due() {
 
 # Catch-up policy as a pure function (also unit-tested): given the config
 # mode, whether the schedule is due, and whether we can ask, decide
-# prompt / run / skip. Note the consequence: with mode "prompt" and no TTY
-# (a Hyprland keybind) the answer is always skip. TRADE-OFF: see design review.
-# catch_up_decision MODE DUE(0/1) HAS_TTY(0/1) -> prompt | run | skip
+# prompt / run / notify / skip. "notify" is what "prompt" degrades to when
+# there is no terminal (a Hyprland keybind): the user gets a desktop
+# notification naming the command instead of a silent nothing, and the
+# "ask once, never run unasked" contract of prompt mode is kept.
+# catch_up_decision MODE DUE(0/1) HAS_TTY(0/1) -> prompt | run | notify | skip
 catch_up_decision() {
   local mode="$1" due="$2" tty="$3"
   (( due )) || { echo skip; return; }
   case "$mode" in
     auto) echo run ;;
-    prompt) (( tty )) && echo prompt || echo skip ;;
+    prompt) (( tty )) && echo prompt || echo notify ;;
     *) echo skip ;;
   esac
 }
@@ -762,18 +770,30 @@ EOF
   } >"$out"
 }
 
-# Pull one advisor's section out of the agent's reply. Accepts `## Name` or
-# `# Name`, case-insensitive, ignoring a trailing "(...)" and any *_` emphasis,
-# because models decorate headings in slightly different ways. The section
-# ends at the next h1/h2 or EOF. Returns 1 if the heading is not present.
-# extract_section FILE NAME -> body of "## NAME" (or "# NAME") up to the next h1/h2, or return 1
+# Pull one advisor's section out of the agent's reply. A heading is `## Name`
+# or `# Name` (case-insensitive, ignoring a trailing "(...)", a trailing colon
+# and any *_` emphasis), OR a line that is nothing but a bold advisor name
+# (`**Critic**`, `**Critic:**`), because some models format that way. A
+# bold-only line counts as a heading only if it names one of the advisors in
+# ALL_NAMES; otherwise a bold label inside a section ("**Evidence:**") would
+# cut the section short. The section ends at the next heading or EOF.
+# Returns 1 if the heading is not present.
+# extract_section FILE NAME [ALL_NAMES] -> section body, or return 1
+#   ALL_NAMES: `|`-separated advisor names; defaults to NAME.
 extract_section() {
-  awk -v name="$2" '
-    BEGIN { lname = tolower(name); found = 0 }
-    /^##? / {
-      h = $0; sub(/^##? +/, "", h); sub(/[ \t]*(\(.*\))?[ \t]*$/, "", h); gsub(/[*_`]/, "", h)
+  awk -v name="$2" -v all="${3:-$2}" '
+    function clean(s) {
+      sub(/^##? +/, "", s); gsub(/[*_`]/, "", s); sub(/:$/, "", s)
+      sub(/[ \t]*(\(.*\))?[ \t]*$/, "", s); return tolower(s)
+    }
+    BEGIN {
+      lname = tolower(name); found = 0
+      n = split(all, parts, "|"); for (i = 1; i <= n; i++) names[tolower(parts[i])] = 1
+    }
+    /^##? / || (/^\*\*[^*]+\*\*:?[ \t]*$/ && (clean($0) in names)) {
+      h = clean($0)
       if (found) exit
-      if (tolower(h) == lname) { found = 1; next }
+      if (h == lname) { found = 1; next }
     }
     found { print }
     END { exit !found }' "$1"
@@ -793,7 +813,7 @@ run_agent() { # AGENT PROMPT_FILE OUTPUT_FILE RUNDIR -> exit code of the command
   [[ -n "$cmd" ]] || die "no [agents.$agent] command in config.toml"
   pf=$(printf '%q' "$2"); of=$(printf '%q' "$3")
   cmd="${cmd//\{prompt_file\}/$pf}"; cmd="${cmd//\{output_file\}/$of}"
-  ( cd "$4" && timeout -k 10 "$AGENT_TIMEOUT" bash -c "$cmd" ) || rc=$?
+  ( umask 077; cd "$4" && timeout -k 10 "$AGENT_TIMEOUT" bash -c "$cmd" ) || rc=$?
   return $rc
 }
 
@@ -837,31 +857,34 @@ run_review() {
   # nag people for keeping things private.
   cov=$(coverage $(( ${#files[@]} + pcount )) "$ndays")
   if below "$cov" "${CFG[reviews.min_coverage]:-0.30}"; then
-    warn "low coverage: entries on $(( ${#files[@]} + pcount )) of $ndays days ($cov < ${CFG[reviews.min_coverage]:-0.30}); continuing"
+    warn "low coverage: entries on $(( ${#files[@]} + pcount )) of $ndays days ($cov < ${CFG[reviews.min_coverage]:-0.30}, $pcount private); continuing"
   fi
 
-  # Word-target precedence: advisor's own `words` > schedule's
-  # words_per_advisor > config default. TRADE-OFF: one could argue the
-  # schedule (per run) should beat the advisor (per prompt); see design review.
+  # Word-target precedence: the schedule's words_per_advisor (this is where
+  # "short check-in" is expressed) > the advisor's own `words` (a per-advisor
+  # default for schedules that do not say) > the config default.
   for id in ${SCH[advisors]:-}; do
     [[ -f "$CONFIG_DIR/advisors/$id.md" ]] || { warn "schedule $name: advisor '$id' not found, skipping"; continue; }
     advisor_enabled "$id" || continue
-    words=$(advisor_words "$id"); words="${words:-${SCH[words_per_advisor]:-${CFG[reviews.default_words_per_advisor]:-300}}}"
+    words="${SCH[words_per_advisor]:-$(advisor_words "$id")}"
+    words="${words:-${CFG[reviews.default_words_per_advisor]:-300}}"
     specs+="$id:$words "
   done
   [[ -n "$(trim "$specs")" ]] || die "schedule $name has no enabled advisors"
 
-  # A fresh 0700 scratch directory per run holds the prompt and the reply.
-  # It is deleted at the end of the run, success or failure, so prompts and
-  # outputs never linger on disk (privacy rule). $$ is our PID, which keeps
-  # two simultaneous runs apart.
+  # A fresh 0700 scratch directory per run holds the prompt and the reply,
+  # and both files are created under umask 077 (in subshells, so the umask
+  # does not leak to the note and last-run files). The directory is deleted
+  # at the end of the run, success or failure, so prompts and outputs never
+  # linger on disk (privacy rule). $$ is our PID, which keeps two
+  # simultaneous runs apart.
   agent="${OMAJOURNAL_AGENT:-${CFG[agent.default]:-claude}}"
   rundir="$STATE_DIR/run/$name-$(date -d "$(now_iso)" +%Y%m%d%H%M%S)-$$"
   mkdir -p "$rundir"; chmod 700 "$rundir"
   pf="$rundir/prompt.md"; of="$rundir/output.md"
   # `${empty[*]-}`: join the array with spaces; the `-` avoids a set -u error
   # when the array is empty (older bash treats an empty array as unset).
-  build_prompt "$pf" "$name" "$start" "$end" "${CFG[language]:-auto}" "${empty[*]-}" "$pcount" "$specs" "${files[@]}"
+  ( umask 077; build_prompt "$pf" "$name" "$start" "$end" "${CFG[language]:-auto}" "${empty[*]-}" "$pcount" "$specs" "${files[@]}" )
   echo "journal: running review '$name' with agent '$agent' over $start..$end (${#files[@]} days)..." >&2
   rc=0; run_agent "$agent" "$pf" "$of" "$rundir" || rc=$?
   # "Non-zero exit -> log, notify failure, no partial note." An empty output
@@ -883,9 +906,13 @@ run_review() {
   # `$(...)` strips trailing newlines, which ate the blank line after the
   # closing `---`; put it back explicitly.
   note+=$'\n'
+  # All advisor names, `|`-joined, so the extractor knows which bold lines
+  # are headings (see extract_section).
+  local all_names=""
+  for s in $specs; do all_names+="${all_names:+|}$(advisor_name "${s%%:*}")"; done
   for s in $specs; do
     id="${s%%:*}"
-    if body=$(extract_section "$of" "$(advisor_name "$id")"); then found=1
+    if body=$(extract_section "$of" "$(advisor_name "$id")" "$all_names"); then found=1
     else body="_(no output from the agent for this advisor)_"; fi
     note+=$'\n'"## $(advisor_name "$id")"$'\n\n'"$(trim_blank "$body")"$'\n'
   done
@@ -917,13 +944,13 @@ run_review() {
 # Semantics: without --now a named schedule runs only if due (so a cron-like
 # caller can call it blindly); --now forces it. --due walks every enabled
 # schedule.
-# Bash subtlety: `schedule_names | while ...` runs the loop in a subshell, so
-# a variable set inside it (a failure flag) would be invisible afterwards.
-# The failure is therefore signalled through a marker file in $STATE_DIR.
-# TRADE-OFF: a `for n in $(schedule_names)` loop would avoid the subshell and
-# the marker file entirely; the design review proposes exactly that.
+# Bash subtlety worth knowing: `schedule_names | while read` would run the
+# loop in a subshell, and a failure flag set inside it would be invisible
+# afterwards. `for n in $(schedule_names)` runs in the current shell, so a
+# plain variable works. (Word splitting on the command substitution is safe
+# because schedule names come from file names without spaces.)
 cmd_review() {
-  local name="" now=0 due=0 n rc=0 r
+  local name="" now=0 due=0 n r failed=0
   while (( $# )); do
     case "$1" in
       --now) now=1; shift ;;
@@ -933,16 +960,15 @@ cmd_review() {
     esac
   done
   if (( due )); then
-    schedule_names | while read -r n; do
+    for n in $(schedule_names); do
       schedule_load "$n"
       [[ "${SCH[enabled]:-true}" != "false" ]] || continue
       if is_due "$(last_run "$n")" "${SCH[cadence_days]}" "$(today)"; then
         r=0; run_review "$n" catchup || r=$?
-        (( r == 1 )) && echo "FAIL $n" >>"$STATE_DIR/.due-fail"
+        if (( r == 1 )); then failed=1; fi     # exit 2 (nothing to review) is not a failure
       else echo "journal: '$n' not due (next $(date_add "$(date_of "$(last_run "$n")")" "${SCH[cadence_days]}"))" >&2; fi
     done
-    if [[ -f "$STATE_DIR/.due-fail" ]]; then rm -f "$STATE_DIR/.due-fail"; return 1; fi
-    return 0
+    return $failed
   fi
   [[ -n "$name" ]] || die "usage: journal review <schedule> [--now] | --due"
   schedule_load "$name"
@@ -955,8 +981,9 @@ cmd_review() {
 
 # Catch-up on `journal open`: for each enabled schedule that is due, apply
 # catch_up_decision. The question is read from /dev/tty rather than stdin so
-# it works even when stdin is a pipe. `|| ans=""` keeps set -e quiet if the
-# read fails (EOF).
+# it works even when stdin is a pipe, and `-t 60` gives up after a minute so
+# a terminal nobody is watching cannot block the hotkey forever. `|| ans=""`
+# keeps set -e quiet when the read fails (EOF or timeout), which counts as "no".
 run_catch_up() { # CONTEXT -> runs due schedules per catch_up_on_open
   local n lr mode tty=0 decision ans
   mode="${CFG[reviews.catch_up_on_open]:-prompt}"
@@ -968,8 +995,12 @@ run_catch_up() { # CONTEXT -> runs due schedules per catch_up_on_open
     decision=$(catch_up_decision "$mode" "$(is_due "$lr" "${SCH[cadence_days]}" "$(today)" && echo 1 || echo 0)" "$tty")
     case "$decision" in
       skip) continue ;;
+      notify)
+        notify "Journal review due" "'$n' is due (last run: ${lr:-never}). Run: journal review $n"
+        log "catch-up $n due, notified (no tty)"
+        continue ;;
       prompt)
-        read -r -p "Review '$n' is due (last run: ${lr:-never}). Run it now? [y/N] " ans </dev/tty || ans=""
+        read -r -t 60 -p "Review '$n' is due (last run: ${lr:-never}). Run it now? [y/N] " ans </dev/tty || ans=""
         [[ "${ans,,}" == y* ]] || continue ;;
     esac
     run_review "$n" catchup || true
@@ -1030,6 +1061,10 @@ cmd_git() {
 
 # The spec forbids touching the user's Hyprland config; printing the line is
 # the whole feature.
+# The plugin id lives in manifest.json; read it from there so the uninstall
+# hint cannot drift from the manifest.
+plugin_id() { jq -r '.id // "willemcr.omajournal"' "$PLUGIN_DIR/manifest.json" 2>/dev/null || echo willemcr.omajournal; }
+
 cmd_hint() {
   cat <<EOF
 Add this to ~/.config/hypr/bindings.lua (journal never edits it):
@@ -1068,7 +1103,7 @@ cmd_setup() {
     if [[ -L "$link" && "$(readlink -f "$link")" == "$SCRIPT_PATH" ]]; then rm -f "$link"; echo "  removed $link" >&2; fi
     cat >&2 <<EOF
 Left untouched: $CONFIG_DIR, $STATE_DIR and $JOURNAL_DIR (your entries).
-To remove the plugin itself: omarchy plugin remove willemcr.omajournal
+To remove the plugin itself: omarchy plugin remove $(plugin_id)
 EOF
     return 0
   fi

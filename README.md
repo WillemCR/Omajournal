@@ -1,9 +1,8 @@
 # omajournal
 
-> **Annotated branch.** This branch has the same code as `claude/beautiful-project-8hwvse`
-> with extensive comments in `bin/journal` and the tests, plus `docs/design-review.md`, a
-> second look at the design choices with concrete alternatives. Behaviour is identical;
-> `tests/run.sh` passes on both.
+> `bin/journal` is heavily commented on purpose: it doubles as a walkthrough of the
+> design and of the bash idioms it uses. `docs/design-review.md` records the choices that
+> were revisited after the first version and what changed.
 
 A local-first journal for [Omarchy](https://omarchy.org) 4 "Quattro". Plain Markdown, one
 file per day, written in Omawrite, reviewed on a schedule by whatever coding agent you
@@ -99,6 +98,10 @@ documented in `docs/json.md`. `SKILL.md` tells a coding agent how to drive all o
 Defaults are copied into `~/.config/omajournal/` on first run only when the target does not
 exist. Updates never overwrite your files.
 
+The config files are a flat TOML subset: `key = value`, `[section]` and `[a.b]` headers,
+quoted strings (with `\"` and `\\` escapes), bare numbers and booleans, one-line arrays of
+strings, `#` comments. No multi-line strings, inline tables or dotted keys.
+
 ### Entry format
 
 ```markdown
@@ -139,12 +142,14 @@ than `min_coverage` of the days have entries, builds one prompt (framing, langua
 dates, the entries, then one section per enabled advisor with its word target), runs the
 agent with a 10 minute timeout, and writes `reviews/<date>-<schedule>.md` with frontmatter
 and one `##` section per advisor. A failed agent run writes nothing. Word target precedence:
-the advisor's `words`, then the schedule's `words_per_advisor`, then
-`reviews.default_words_per_advisor`.
+the schedule's `words_per_advisor`, then the advisor's own `words` (the shipped advisors set
+none), then `reviews.default_words_per_advisor`.
 
 When you run `journal open` and a schedule is overdue, the CLI asks once whether to run it
-over the full missed span (`catch_up_on_open = "prompt" | "auto" | "never"`). The timer
-does the same without asking. One catch-up run per schedule, never one per missed interval.
+over the full missed span (`catch_up_on_open = "prompt" | "auto" | "never"`). From a
+hotkey there is no terminal to ask on, so `prompt` sends a desktop notification naming the
+command instead; `auto` runs it regardless. The timer runs due schedules without asking.
+One catch-up run per schedule, never one per missed interval.
 
 ## Privacy
 
@@ -152,7 +157,8 @@ Running a review sends the entries in that window to the agent you configured, a
 therefore to that agent's provider. Nothing else leaves the machine: there is no telemetry
 and no network access other than `git push` (if you enable it) and the agent's own traffic.
 
-`private: true` in a day's frontmatter excludes that whole day from every review, always.
+`private: true` in a day's frontmatter excludes that whole day from every review, always
+(`yes` and `on` are accepted too, in any case).
 Prompts and agent output are deleted after each run; `log.txt` records only timestamps,
 schedule names, the agent name and exit codes.
 
@@ -162,11 +168,15 @@ Set `[agent] default` to one of these keys, or add your own `[agents.<name>]` wi
 `command` containing `{prompt_file}` and `{output_file}`. The command runs through
 `bash -c` in a private scratch directory, so `cwd` is never your journal or a project.
 
+Your entries are untrusted text as far as the agent is concerned, so the shipped commands
+give it no tools: a review needs a model, not a shell. Keep that property if you write
+your own adapter.
+
 | key | command | verified |
 |---|---|---|
-| `claude` | `claude -p --output-format text < {prompt_file} > {output_file}` | Live run: a real review note came back correctly sectioned. |
-| `codex` | `codex exec - --ephemeral --skip-git-repo-check -o {output_file} < {prompt_file} > /dev/null` | Flags checked against the `codex exec` CLI definition (`-` reads the prompt from stdin, `-o` writes the last message). Not run live. |
-| `opencode` | `opencode run < {prompt_file} > {output_file}` | Checked against the `opencode run` source: piped stdin is appended to the message. Its default output starts with a `> agent · model` header line, which lands above the first advisor section and is dropped when sections are extracted. Not run live. |
+| `claude` | `claude -p --tools '' --output-format text < {prompt_file} > {output_file}` | Live run with the original command produced a correctly sectioned note; `--tools ''` ("disable all tools") checked against `claude --help`. |
+| `codex` | `codex exec - --sandbox read-only --ephemeral --skip-git-repo-check -o {output_file} < {prompt_file} > /dev/null` | Flags checked against the `codex exec` CLI definition (`-` reads the prompt from stdin, `-o` writes the last message). Not run live. |
+| `opencode` | `opencode run < {prompt_file} > {output_file}` | Checked against the `opencode run` source: piped stdin is appended to the message. Its default output starts with a `> agent · model` header line, which lands above the first advisor section and is dropped when sections are extracted. OpenCode has no flag to disable tools; configure an agent without tools in its own config and add `--agent <name>` here. Not run live. |
 
 If you see `_(no output from the agent for this advisor)_` in a note, the agent did not
 use the `## <Advisor>` headings the prompt asks for; the raw text is kept under
@@ -196,7 +206,7 @@ directory are left alone. Delete them yourself if you want them gone.
 
 ## Development
 
-The CLI is bash (about 830 lines in `bin/journal`) plus jq. The spec suggested moving to
+The CLI is bash (about 900 lines of code plus as many of comments in `bin/journal`) plus jq. The spec suggested moving to
 Go or Rust past roughly 600 lines. Bash won because Omarchy installs a plugin with a plain
 `git clone` and has no build hook, so a compiled binary would have to be committed or built
 by the user. The file is split into numbered sections and can be sourced for unit tests. If

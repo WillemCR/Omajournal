@@ -43,7 +43,7 @@ assert_ok is_due 2026-09-01T09:00:00+00:00 2 2026-09-03       # checkin 5/2
 # --- catch-up decision
 assert_eq run    "$(catch_up_decision auto 1 0)"   "auto + due -> run"
 assert_eq prompt "$(catch_up_decision prompt 1 1)" "prompt + due + tty -> prompt"
-assert_eq skip   "$(catch_up_decision prompt 1 0)" "prompt + due, no tty -> skip"
+assert_eq notify "$(catch_up_decision prompt 1 0)" "prompt + due, no tty -> notify"
 assert_eq skip   "$(catch_up_decision never 1 1)"  "never -> skip"
 assert_eq skip   "$(catch_up_decision auto 0 1)"   "not due -> skip"
 
@@ -55,12 +55,16 @@ assert_ok is_private "$tmp"
 assert_eq '{"date":"2026-09-02","mood":6,"private":true}' "$(fm_json "$tmp" | jq -c .)" "fm_json types"
 printf -- '---\ndate: 2026-09-02\nprivate: false\n---\n' >"$tmp"
 assert_fail is_private "$tmp"
+for v in yes On TRUE; do printf -- '---\nprivate: %s\n---\n' "$v" >"$tmp"; assert_ok is_private "$tmp"; done
+for v in no 1 "" ; do printf -- '---\nprivate: %s\n---\n' "$v" >"$tmp"; assert_fail is_private "$tmp"; done
 printf 'no frontmatter\n' >"$tmp"
 assert_fail is_private "$tmp"
 
 # --- TOML parsing
 printf 'a = "x # not comment"  # comment\nn = 3 # c\n[s.t]\nlist = ["p", "q"]\nflag = true\n' >"$tmp"
 assert_eq $'a\tx # not comment\nn\t3\ns.t.list\tp q\ns.t.flag\ttrue' "$(toml_parse "$tmp")" "toml_parse sections, arrays, comments"
+printf '%s\n' 'q = "say \"hi\" \\ and '"'"'x'"'"'"  # c' >"$tmp"
+assert_eq $'q\tsay "hi" \\ and \'x\'' "$(toml_parse "$tmp")" "toml_value decodes escaped quote and backslash"
 
 # --- prompt assembly with word targets
 # build_prompt reads advisor files from $CONFIG_DIR, so point CONFIG_DIR at a
@@ -91,5 +95,9 @@ printf '## Critic\nline one\n\n## Summary (200 words)\nsum\n# Trailing\nx\n' >"$
 assert_eq $'line one\n' "$(extract_section "$tmp" Critic)"$'\n' "extract first section"
 assert_eq 'sum' "$(extract_section "$tmp" summary)" "extract case-insensitive, trailing parenthetical ignored"
 assert_fail extract_section "$tmp" Coach
+printf '**Critic**\nharsh\n**Evidence:**\nquote\n**Summary:**\nsum\n' >"$tmp"
+assert_eq $'harsh\n**Evidence:**\nquote' "$(extract_section "$tmp" Critic 'Critic|Summary')" "bold heading; bold label inside body is not a boundary"
+assert_eq 'sum' "$(extract_section "$tmp" Summary 'Critic|Summary')" "bold heading with colon"
+assert_fail extract_section "$tmp" Evidence 'Critic|Summary'   # bold label that is not an advisor is body text
 
 report

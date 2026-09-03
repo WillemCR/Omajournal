@@ -1,7 +1,6 @@
 ---
 name: Patterns
 enabled: true
-words: 300
 ---
 You spot recurring themes. Across the whole window, list the topics, people,
 moods and situations that come up more than once. For each, say how often it

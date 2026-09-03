@@ -1,10 +1,9 @@
 # Design review: a second look at Phase 1
 
-Written while annotating `bin/journal` on the `-annotated` branch. The code on both
-branches is identical; this file lists the choices I would revisit, in rough order of
-importance, each with the reasoning on both sides and a concrete alternative. Nothing here
-is applied yet. The "Bugs" section at the end is empty on purpose: re-reading the code line
-by line did not turn up behaviour that contradicts the spec or the tests, only choices.
+Written while annotating `bin/journal`. Each item gives the reasoning on both sides and a
+concrete alternative, and a **Status** line says what was done about it. The "Bugs" section
+at the end is empty on purpose: re-reading the code line by line did not turn up behaviour
+that contradicts the spec or the tests, only choices.
 
 ## 1. Adapters give the agent tools it does not need (security)
 
@@ -28,6 +27,8 @@ makes that explicit and survives a changed user default. OpenCode has no single 
 the closest is a dedicated agent in its config with tools disabled, selected via
 `--agent`. I would apply the Claude change now and document the other two.
 
+**Status:** applied. `claude` uses `--tools ''`, `codex` adds `--sandbox read-only`, OpenCode is documented in the README.
+
 ## 2. Catch-up never fires from the hotkey
 
 `catch_up_on_open = "prompt"` is the default, and `journal open` from a Hyprland bind has
@@ -40,6 +41,8 @@ Alternatives: (a) when there is no TTY, send a notification "weekly review is du
 `journal review weekly`" instead of silently skipping; (b) treat "prompt" without a TTY as
 "auto" only when the editor is a GUI, since the review can run in the background while the
 user writes. I prefer (a): it keeps the "ask once" contract and costs nothing.
+
+**Status:** applied, option (a). `catch_up_decision` returns `notify` for prompt mode without a TTY; `run_catch_up` sends the notification and logs it. The prompt itself now times out after 60 s.
 
 ## 3. `review --due` uses a subshell and a marker file
 
@@ -59,6 +62,8 @@ return $failed
 
 Same behaviour, no temp file, no subshell.
 
+**Status:** applied as proposed.
+
 ## 4. `journal list` forks jq three times per entry
 
 Each entry object is built with one `jq -cn` and then read back with three `jq -r` calls to
@@ -75,6 +80,8 @@ Text output could then be rendered from that array with one more jq call. The tr
 "one jq program to understand" against "bash filters that mirror the text output line by
 line". Worth doing before the Phase 2 panel starts polling `list --json`.
 
+**Status:** applied. Filters and the text rendering are both done by jq on the slurped array; one entry object is built per entry and nothing is read back.
+
 ## 5. Private days count as covered
 
 Coverage is `(days with entries + private days) / window days`. A user who marks half
@@ -82,6 +89,8 @@ their days private will never see the low-coverage warning, even though the advi
 only half the window. The alternative, counting private days as gaps, would nag people for
 using the privacy switch. A middle path: keep the number as is but mention the private
 count in the warning, which the prompt already does for the model. I would leave this.
+
+**Status:** kept; the warning now states the private count.
 
 ## 6. Word-target precedence
 
@@ -92,6 +101,8 @@ advisor file that hard-codes 300 silently defeats it. Since the shipped advisors
 `words`, the schedule value is effectively ignored today. I would flip it to schedule >
 advisor > default, and ship advisors without `words` so the schedule wins by default.
 
+**Status:** applied. Order is schedule > advisor > config default, and the shipped advisors no longer set `words`.
+
 ## 7. Catch-up window starts on the last-run day
 
 Per spec `window_start = last_run`, so a weekly review that ran on the 3rd and runs again
@@ -99,12 +110,16 @@ on the 10th covers eight days; the 3rd is reviewed twice. Harmless, and the spec
 overlap is fine, but `date_add "$(date_of "$lr")" 1` would make windows contiguous instead.
 Keeping it as specified.
 
+**Status:** kept as specified.
+
 ## 8. Same-day reviews overwrite each other
 
 Notes are named `<window_end>-<schedule>.md`. Running `journal review weekly --now` twice
 in a day replaces the first note. Entries are append-only; notes are not. Options: add a
 time suffix when the file exists, or keep the overwrite and rely on git. With git enabled
 the old note is one commit back, so I lean towards keeping the predictable name.
+
+**Status:** kept.
 
 ## 9. The TOML reader
 
@@ -115,12 +130,16 @@ README. The honest fix is either a one-line README note ("flat TOML subset, no e
 or switching the config to JSON and using jq, which would also make `config set` trivial.
 JSON is worse to hand-edit, so: README note.
 
+**Status:** partly applied. `\"` and `\\` escapes are now decoded (they were needed the moment the claude adapter wanted an empty argument); the README documents the subset.
+
 ## 10. `private:` is only honoured when it is exactly `true`
 
 `private: yes`, `Private: true` and `private: True` are all treated as not private. Strict
 matching is predictable and the template writes the exact form, but this is the one switch
 where a false negative costs the user something. I would accept `true`, `yes` and `on`,
 case-insensitively, and nothing else.
+
+**Status:** applied: `true`, `yes`, `on`, any case.
 
 ## 11. Bash at 830 lines
 
@@ -132,6 +151,8 @@ adds the status/reviews commands proposed in `docs/phase-2-notes.md`, that is th
 rewrite in Go and commit a small static binary per architecture, keeping `bin/journal` as a
 thin launcher. The JSON shapes and file formats are the contract; the tests would carry
 over almost unchanged since they drive the CLI as a process.
+
+**Status:** kept; revisit at Phase 2.
 
 ## 12. Smaller notes
 
@@ -150,6 +171,8 @@ over almost unchanged since they drive the CLI as a process.
 - The section extractor accepts `#` and `##` headings with optional emphasis. Models
   sometimes emit `**Critic**` on its own line with no `#`; that lands in "Unstructured
   output". A second pass accepting bold-only headings would catch it.
+
+**Status:** applied: 60 s read timeout on the catch-up prompt, plugin id read from `manifest.json`, `umask 077` for prompt and output files, bold-only headings recognised when they name an advisor. Kept: `now_iso` timezone behaviour, `entry_files` scope.
 
 ## Bugs found on re-read
 

@@ -38,7 +38,7 @@ assert_eq rant "$("$J" show 2026-09-03 --json | jq -r '.entries[0].template')" "
 "$J" config set reviews.min_coverage 0.5 >/dev/null     # 3/7 = 0.43 is below this
 out=$("$J" review weekly --now 2>"$HOME/err"); rc=$?
 assert_eq 0 "$rc" "review exits 0"
-assert_match 'low coverage: entries on 3 of 7 days \(0\.43 < 0\.5\)' "$(cat "$HOME/err")" "low-coverage warning printed"
+assert_match 'low coverage: entries on 3 of 7 days \(0\.43 < 0\.5, 0 private\)' "$(cat "$HOME/err")" "low-coverage warning printed"
 "$J" config set reviews.min_coverage 0.3 >/dev/null
 "$J" review weekly --now >/dev/null 2>"$HOME/err"
 assert_fail grep -q 'low coverage' "$HOME/err"
@@ -84,6 +84,34 @@ OMAJOURNAL_AGENT=bad "$J" review checkin --now >/dev/null 2>&1; assert_eq 1 "$?"
 assert_fail test -e "$HOME/Journal/reviews/2026-09-03-checkin.md"
 assert_fail test -e "$HOME/.local/state/omajournal/last-run/checkin.txt"
 assert_match 'exit=3 .*FAILED' "$(cat "$HOME/.local/state/omajournal/log.txt")" "failure logged"
+
+# --- word targets: schedule beats advisor beats config default (stub echoes the prompt)
+fresh_home
+"$J" open >/dev/null
+"$J" review checkin --now >/dev/null 2>&1
+assert_match 'Target length: about 250 words' "$(cat "$HOME/Journal/reviews/2026-09-03-checkin.md")" "schedule words_per_advisor wins"
+sed -i '/^words_per_advisor/d' "$HOME/.config/omajournal/schedules/checkin.toml"
+sed -i 's/^enabled: true/enabled: true\nwords: 120/' "$HOME/.config/omajournal/advisors/coach.md"
+"$J" review checkin --now >/dev/null 2>&1
+assert_match 'Target length: about 120 words' "$(cat "$HOME/Journal/reviews/2026-09-03-checkin.md")" "advisor words used when schedule is silent"
+sed -i '/^words: /d' "$HOME/.config/omajournal/advisors/coach.md"
+"$J" config set reviews.default_words_per_advisor 90 >/dev/null
+"$J" review checkin --now >/dev/null 2>&1
+assert_match 'Target length: about 90 words' "$(cat "$HOME/Journal/reviews/2026-09-03-checkin.md")" "config default used last"
+
+# --- review --due: a failing agent makes the whole run exit 1
+fresh_home
+"$J" open >/dev/null
+printf '\n[agents.bad]\ncommand = "exit 3"\n' >>"$HOME/.config/omajournal/config.toml"
+OMAJOURNAL_AGENT=bad "$J" review --due >/dev/null 2>&1; assert_eq 1 "$?" "--due propagates agent failure"
+
+# --- catch-up without a tty in prompt mode: notifies, never runs a review
+fresh_home
+"$J" config set reviews.catch_up_on_open prompt >/dev/null
+OMAJOURNAL_NOW=2026-09-01T08:00:00+00:00 "$J" open </dev/null >/dev/null 2>&1
+"$J" open </dev/null >/dev/null 2>&1
+assert_fail test -e "$HOME/Journal/reviews"
+assert_match 'catch-up checkin due, notified' "$(cat "$HOME/.local/state/omajournal/log.txt")" "notify path logged"
 
 # --- review --due runs only due schedules
 fresh_home

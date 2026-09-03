@@ -23,11 +23,13 @@ default = "claude"             # key into [agents.*]
 
 # Adapters. {prompt_file} and {output_file} are substituted with quoted paths.
 # The command runs via bash with a 10 minute timeout, cwd = a scratch dir.
+# Entries are untrusted text, so the shipped commands give the agent no tools:
+# a review needs a model, not a shell.
 [agents.claude]
-command = "claude -p --output-format text < {prompt_file} > {output_file}"
+command = "claude -p --tools '' --output-format text < {prompt_file} > {output_file}"
 
 [agents.codex]
-command = "codex exec - --ephemeral --skip-git-repo-check -o {output_file} < {prompt_file} > /dev/null"
+command = "codex exec - --sandbox read-only --ephemeral --skip-git-repo-check -o {output_file} < {prompt_file} > /dev/null"
 
 [agents.opencode]
 command = "opencode run < {prompt_file} > {output_file}"

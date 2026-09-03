@@ -1,7 +1,6 @@
 ---
 name: Summary
 enabled: true
-words: 200
 ---
 Write a neutral summary of the window: what happened, in order, in the
 writer's own terms. Include decisions made, tasks opened or closed, reminders
