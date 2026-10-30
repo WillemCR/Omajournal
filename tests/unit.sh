@@ -90,6 +90,28 @@ assert_eq "Advisors Critic Entries plain" "$(grep -E '^## ' "$out" | sed 's/^## 
 build_prompt "$out" weekly 2026-09-03 2026-09-03 nl "" 0 "critic:150" "$e1"
 assert_match 'reply in "nl"' "$(cat "$out")" "explicit language"
 
+# --- untouched sections
+mkdir -p "$CONFIG_DIR/templates"
+printf -- '---\ndate: {{date}}\n---\n\nTakeaway:\n' >"$CONFIG_DIR/templates/daily.md"
+printf 'With {{name}} at {{time}} on {{date}}:\n' >"$CONFIG_DIR/templates/talk.md"
+d1="$e1d/2026-09-05.md"
+printf -- '---\ndate: 2026-09-05\n---\n\n## 08:00 daily\n\nTakeaway:\n' >"$d1"
+assert_eq "" "$(written_sections "$d1")" "template body alone is untouched"
+assert_eq $'daily\t' "$(scan_sections "$d1" last)" "untouched final section reported"
+assert_fail has_writing "$d1"
+printf -- '---\ndate: 2026-09-05\n---\n\n## 08:00 daily\n\nTakeaway: fine\n\n## Ideas\n' >"$d1"
+assert_ok has_writing "$d1"
+assert_eq "" "$(scan_sections "$d1" last)" "written final section is not reusable"
+assert_match '## Ideas' "$(written_sections "$d1")" "a free-form heading stays in the body"
+printf -- '---\ndate: 2026-09-05\n---\n\n## 09:30 talk @R&D\nWith R&D at 09:30 on 2026-09-05:\n\n## 10:00 gone @X\n\n' >"$d1"
+assert_fail has_writing "$d1"
+assert_eq $'gone\tX' "$(scan_sections "$d1" last)" "placeholders filled, missing template with blank body is untouched"
+printf -- '---\ndate: 2026-09-05\n---\n\n## 10:00 gone\nKept.\n' >"$d1"
+assert_ok has_writing "$d1"
+printf -- '---\ndate: 2026-09-05\n---\n' >"$d1"
+assert_fail has_writing "$d1"
+assert_fail has_writing "$e1d/2026-01-01.md"
+
 # --- section extraction from agent output
 printf '## Critic\nline one\n\n## Summary (200 words)\nsum\n# Trailing\nx\n' >"$tmp"
 assert_eq $'line one\n' "$(extract_section "$tmp" Critic)"$'\n' "extract first section"

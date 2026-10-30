@@ -30,6 +30,7 @@ journal list [--from D] [--to D] [--with NAME] [--template T] [--json]
 journal show <date> [--json]
 journal set-fm <date> <key> <value>                         # mood 1-10, sleep hours, private true/false
 journal status --json                                       # today, streak, due, running, last review
+                                                            # (a section still holding only its template is not an entry)
 journal review <schedule> [--now] | --due                   # --now forces; --due runs all due
 journal reviews list [--json] | show <date-schedule> [--json]
 journal templates | advisors | schedules  [--json]

@@ -27,6 +27,8 @@ Array of entry objects, chronological. Files under `reviews/` are never included
 - `with` is the `@Name` parsed from the heading, or `null`.
 - `private` reflects the day's frontmatter; private entries are listed but never reviewed.
 - `body` is the section text without the heading, leading and trailing blank lines removed.
+- A section still holding exactly its template is not an entry and is not listed. The text stays
+  in the file; `journal show` without `--json` prints the file as it is.
 
 ## `journal show <date> --json`
 
@@ -105,8 +107,9 @@ The one call a panel polls. Everything is derived from files on each call.
 ```
 
 - `today.file` is `null` when nothing has been written today; `mood` and `sleep` are `null` when unset.
-- `streak_days` counts consecutive days with a day file, ending today, or yesterday when today is
-  still empty. Private days count.
+- `today.entries` counts written sections only, so `today.file` can exist while `entries` is 0.
+- `streak_days` counts consecutive days with something written, ending today, or yesterday when
+  today is still empty. Private days count. A day with only a mood or an untouched template does not.
 - `due` lists enabled schedules whose cadence has elapsed. `running` lists reviews in progress
   (a marker whose process has died is discarded). `last_review` is `null` before the first note.
 

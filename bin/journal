@@ -438,6 +438,63 @@ file_entries() {
 # drop them at EOF); the second deletes everything up to the first non-blank.
 trim_blank() { printf '%s' "$1" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}' | sed -e '/./,$!d'; }
 
+# A section still holding exactly what its template put there was opened but
+# never written in. Counting those would inflate streaks and send bare
+# templates to the advisors, so everything that reads entries goes through
+# this filter. The file itself is never changed: "untouched" is computed by
+# re-rendering the template named in the heading and comparing, ignoring
+# surrounding whitespace. A blank section is untouched whatever its template.
+# Editing a template later only means older untouched sections read as written.
+# scan_sections FILE MODE
+#   text: the day without frontmatter and without untouched sections. Text
+#         above the first heading is kept when it is not blank, because a
+#         hand-written file with no headings is still writing.
+#   last: "template<TAB>name" of the final section, only if it is untouched.
+scan_sections() {
+  local base="${1##*/}"
+  awk -v tdir="$CONFIG_DIR/templates" -v date="${base%.md}" -v mode="$2" '
+    function strip(s) { sub(/^[ \t\r\n]+/, "", s); sub(/[ \t\r\n]+$/, "", s); return s }
+    function fill(s, key, val,    i, out) {
+      out = ""
+      while ((i = index(s, key)) > 0) { out = out substr(s, 1, i - 1) val; s = substr(s, i + length(key)) }
+      return out s
+    }
+    function rendered(    f, line, n, skip, out) {
+      f = tdir "/" tpl ".md"; out = ""; n = 0; skip = 0
+      while ((getline line < f) > 0) {
+        n++
+        if (n == 1 && line == "---") { skip = 1; continue }
+        if (skip) { if (line == "---") skip = 0; continue }
+        out = out line "\n"
+      }
+      close(f)
+      return strip(fill(fill(fill(out, "{{date}}", date), "{{time}}", time), "{{name}}", name))
+    }
+    function flush(    b) {
+      b = strip(body)
+      if (!started) { if (b != "" && mode == "text") printf "%s", body; return }
+      untouched = (b == "" || b == rendered())
+      if (!untouched && mode == "text") { print heading; printf "%s", body }
+    }
+    NR == 1 && $0 == "---" { fm = 1; next }
+    fm { if ($0 == "---") fm = 0; next }
+    /^##[ \t]+[0-9][0-9]:[0-9][0-9][ \t]+[A-Za-z0-9_-]+([ \t]+@.+)?$/ {
+      flush()
+      started = 1; heading = $0; body = ""
+      s = $0; sub(/^##[ \t]+/, "", s); time = substr(s, 1, 5); s = substr(s, 6); sub(/^[ \t]+/, "", s)
+      if (match(s, /[ \t]+@/)) { tpl = substr(s, 1, RSTART - 1); name = strip(substr(s, RSTART + RLENGTH)) }
+      else { tpl = s; name = "" }
+      next
+    }
+    { body = body $0 "\n" }
+    END {
+      flush()
+      if (mode == "last" && started && untouched) printf "%s\t%s\n", tpl, name
+    }' "$1"
+}
+written_sections() { scan_sections "$1" text; }
+has_writing() { [[ -f "$1" && -n "$(scan_sections "$1" text)" ]]; }
+
 # entry_json DATE FILE PRIVATE -> one JSON object per entry (compact lines).
 # Reads the \x1e-separated records (`read -d $'\x1e'`), then splits fields on
 # \x1f. `read` cannot split a multi-line body on \x1f directly (it stops at
@@ -453,7 +510,7 @@ entry_json() {
       --arg file "$file" --argjson private "$priv" --arg body "$body" \
       '{date:$date, time:$time, template:$template, with:(if $with=="" then null else $with end),
         file:$file, private:$private, body:$body}'
-  done < <(file_entries "$file")
+  done < <(file_entries <(written_sections "$file"))
 }
 
 # ---------------------------------------------------------------- 4. entries
@@ -488,6 +545,8 @@ render_frontmatter() { # TEMPLATE_FILE DATE -> frontmatter block
 # The core write of the whole tool: create the day file if needed, append one
 # `## HH:MM template [@Name]` section. Appending (`>>`) rather than rewriting
 # means an entry can never clobber what the user typed earlier that day.
+# Pressing the hotkey again without writing reuses the section already waiting
+# at the end of the file, which keeps the time it was first opened.
 append_entry() { # DATE TEMPLATE NAME TIME -> path
   local date="$1" tpl="$2" name="$3" time="$4" tfile file heading
   tfile="$CONFIG_DIR/templates/$tpl.md"
@@ -497,6 +556,7 @@ append_entry() { # DATE TEMPLATE NAME TIME -> path
   file=$(entry_path "$date")
   mkdir -p "$(dirname "$file")"
   [[ -f "$file" ]] || render_frontmatter "$tfile" "$date" >"$file"
+  if [[ "$(scan_sections "$file" last)" == "$tpl"$'\t'"$name" ]]; then printf '%s\n' "$file"; return 0; fi
   heading="## $time $tpl"; [[ -n "$name" ]] && heading+=" @$name"
   # `{ ...; } >>file` groups the two writes into one append.
   { printf '\n%s\n' "$heading"; render_template "$tfile" "$date" "$time" "$name"; } >>"$file"
@@ -839,9 +899,8 @@ EOF
       printf '### %s' "$d"
       [[ -n "$mood$sleep" ]] && printf ' (%s%s)' "${mood:+mood $mood}" "${sleep:+${mood:+, }sleep $sleep}"
       printf '\n\n'
-      # awk: skip frontmatter; prefix every heading with two more `#`.
-      awk 'NR==1 && $0=="---" {fm=1; next} fm { if ($0=="---") fm=0; next }
-           /^#/ { print "##" $0; next } { print }' "$f"
+      # Prefix every heading with two more `#`.
+      written_sections "$f" | awk '/^#/ { print "##" $0; next } { print }'
       printf '\n'
     done
     printf '## Advisors\n\n'
@@ -937,12 +996,15 @@ run_review() (
   ndays=$(( $(days_between "$start" "$end") + 1 ))
 
   # Walk the window day by day. Three buckets: reviewable files, private days
-  # (counted, never read further), empty days (listed in the prompt).
+  # (counted, never read further), empty days (listed in the prompt). A day
+  # holding only untouched templates is an empty day.
   d="$start"
   while [[ ! "$d" > "$end" ]]; do
     f=$(entry_path "$d")
     if [[ -f "$f" ]]; then
-      if is_private "$f"; then pcount=$((pcount + 1)); else files+=("$f"); fi
+      if is_private "$f"; then pcount=$((pcount + 1))
+      elif has_writing "$f"; then files+=("$f")
+      else empty+=("$d"); fi
     else empty+=("$d"); fi
     d=$(date_add "$d" 1)
   done
@@ -1094,14 +1156,15 @@ cmd_reviews() {
   esac
 }
 
-# Consecutive days with a day file, counting back from today (or from
+# Consecutive days with something written, counting back from today (or from
 # yesterday when today has nothing yet, so the streak does not read 0 at
-# breakfast). Private days count: the user wrote.
+# breakfast). Private days count: the user wrote. A day with only a mood or an
+# untouched template does not.
 streak_days() {
   local d n=0
   d=$(today)
-  [[ -f "$(entry_path "$d")" ]] || d=$(date_add "$d" -1)
-  while [[ -f "$(entry_path "$d")" ]] && (( n < 3650 )); do n=$((n + 1)); d=$(date_add "$d" -1); done
+  has_writing "$(entry_path "$d")" || d=$(date_add "$d" -1)
+  while has_writing "$(entry_path "$d")" && (( n < 3650 )); do n=$((n + 1)); d=$(date_add "$d" -1); done
   echo "$n"
 }
 

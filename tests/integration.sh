@@ -209,12 +209,12 @@ sleep 2
 assert_eq "journal: 2026-09-03 note" "$(git -C "$HOME/Journal" log -1 --format=%s)" "open --detach commits after the editor exits"
 
 # Existing-file edits use the same editor/commit path without appending a template.
-count=$("$J" list --json | jq length)
+count=$(grep -c '^## ' "$HOME/Journal/2026/09/2026-09-03.md")
 printf '#!/bin/sh\nprintf "\\nEdited existing entry.\\n" >> "$1"\n' >"$HOME/bin/edit-entry"
 chmod +x "$HOME/bin/edit-entry"
 "$J" config set editor "$HOME/bin/edit-entry" >/dev/null
 OMAJOURNAL_NO_EDITOR= "$J" edit 2026-09-03 >/dev/null
-assert_eq "$count" "$("$J" list --json | jq length)" "edit does not append an entry"
+assert_eq "$count" "$(grep -c '^## ' "$HOME/Journal/2026/09/2026-09-03.md")" "edit does not append a section"
 assert_eq "journal: edit 2026-09-03" "$(git -C "$HOME/Journal" log -1 --format=%s)" "edit commits after editor exit"
 assert_match 'Edited existing entry' "$(cat "$HOME/Journal/2026/09/2026-09-03.md")" "edit launches configured editor"
 "$J" edit "$HOME/err" >/dev/null 2>&1; assert_eq 1 "$?" "edit rejects files outside journal/config"
@@ -224,6 +224,7 @@ ln -s "$HOME/err" "$HOME/Journal/outside.md"
 
 # Automatic catch-up must not block detached capture on a model response.
 fresh_home
+"$J" new note >/dev/null
 "$J" config set reviews.catch_up_on_open auto >/dev/null
 printf '\n[agents.slow]\ncommand = "sleep 2; cat {prompt_file} > {output_file}"\n' >>"$HOME/.config/omajournal/config.toml"
 before=$(date +%s%N); OMAJOURNAL_AGENT=slow "$J" open --detach >/dev/null; after=$(date +%s%N)
@@ -234,6 +235,48 @@ for attempt in {1..100}; do
   sleep 0.1
 done
 assert_ok test -f "$HOME/Journal/reviews/2026-09-03-weekly.md"
+
+# --- an untouched template is not an entry
+fresh_home
+"$J" config set editor true >/dev/null
+day="$HOME/Journal/2026/09/2026-09-03.md"
+"$J" open >/dev/null; "$J" open >/dev/null
+assert_eq 1 "$(grep -c '^## ' "$day")" "second open reuses the untouched section"
+"$J" new note >/dev/null
+assert_eq 2 "$(grep -c '^## ' "$day")" "a different template still gets its own section"
+assert_eq 0 "$("$J" list --json | jq length)" "untouched sections are not listed"
+assert_eq 0 "$("$J" status --json | jq '.today.entries')" "untouched sections are not counted"
+assert_eq 0 "$("$J" status --json | jq '.streak_days')" "untouched day has no streak"
+"$J" review checkin --now >/dev/null 2>"$HOME/err"; assert_eq 2 "$?" "untouched day has nothing to review"
+"$J" new interaction --name Sanne >/dev/null; "$J" new interaction --name Noor >/dev/null
+assert_eq 4 "$(grep -c '^## ' "$day")" "another name gets its own section"
+"$J" set-fm 2026-09-03 mood 7 >/dev/null
+assert_eq 0 "$("$J" status --json | jq '.streak_days')" "a mood alone is not writing"
+sed -i 's/^Takeaway:$/Takeaway: REAL_TEXT/' "$day"
+assert_eq 1 "$("$J" list --json | jq length)" "a filled-in section is listed"
+assert_eq daily "$("$J" list --json | jq -r '.[0].template')" "and only that one"
+assert_eq 1 "$("$J" status --json | jq '.streak_days')" "a filled-in section starts the streak"
+"$J" review checkin --now >/dev/null 2>&1
+note="$HOME/Journal/reviews/2026-09-03-checkin.md"
+assert_ok test -f "$note"
+"$J" config set editor stub-editor >/dev/null
+"$J" new interaction --name Noor >/dev/null
+assert_eq 4 "$(grep -c '^## ' "$day")" "reuse fills the waiting section"
+"$J" new interaction --name Noor >/dev/null
+assert_eq 5 "$(grep -c '^## ' "$day")" "a written section is never reused"
+printf 'Free text without any heading.\n' >"$HOME/Journal/2026/09/2026-09-02.md"
+assert_eq 2 "$("$J" status --json | jq '.streak_days')" "a hand-written file with no headings counts"
+# what reaches the agent
+fresh_home
+"$J" config set editor true >/dev/null
+printf '\n[agents.echo]\ncommand = "cp {prompt_file} {output_file}"\n' >>"$HOME/.config/omajournal/config.toml"
+day="$HOME/Journal/2026/09/2026-09-03.md"
+OMAJOURNAL_NOW=2026-09-02T08:00:00+00:00 "$J" open >/dev/null
+"$J" new rant >/dev/null; "$J" new note >/dev/null
+printf 'WRITTEN_MARKER\n' >>"$day"
+OMAJOURNAL_AGENT=echo "$J" review weekly --now >/dev/null 2>&1
+note="$HOME/Journal/reviews/2026-09-03-weekly.md"
+assert_eq 0 "$(grep -c 'How it should work' "$note")" "untouched sections never reach the agent"
 
 # --- hint
 assert_match 'o\.bind\("SUPER \+ SHIFT \+ J", "Journal", \{ launch = "journal open" \}\)' "$("$J" hint)" "hint prints bind line"

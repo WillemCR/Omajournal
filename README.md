@@ -150,6 +150,11 @@ Templates use `{{date}}`, `{{time}}` and `{{name}}` (interaction asks for the na
 do not pass `--name`). A template with its own frontmatter block provides the day's
 frontmatter on the first entry of the day; later entries append only their section.
 
+A section still holding exactly its template is not an entry: it is left out of `list`,
+`status`, streaks and reviews, and a day with nothing else counts as empty. Opening the same
+template again without writing reuses that section, which keeps the time it was first opened,
+so pressing the hotkey twice cannot pile up blanks. The file is never rewritten to remove one.
+
 ### Reviews
 
 A schedule such as `schedules/weekly.toml`:
