@@ -80,6 +80,73 @@ values `null`, everything else strings. Exit 2 if there is no file for that date
 `due` is computed against today: `true` when never run or when
 `today - date(last_run) >= cadence_days`. `next_due` is `null` when never run.
 
+## `journal status --json`
+
+The one call a panel polls. Everything is derived from files on each call.
+
+```json
+{
+  "today": { "date": "2026-09-03", "file": "/home/me/Journal/2026/09/2026-09-03.md",
+             "entries": 3, "private": false, "mood": 6, "sleep": 7.5 },
+  "state_dir": "/home/me/.local/state/omajournal",
+  "results": [{ "schedule": "weekly", "outcome": "failed", "exit_code": 1,
+                "message": "agent 'claude' failed (exit 3); no note written",
+                "file": null, "generated_at": "2026-09-03T09:55:00+02:00" }],
+  "config": { "editor": "omawrite", "agent": "claude", "catch_up_on_open": "prompt",
+              "notify": true, "default_template": "daily", "language": "auto" },
+  "streak_days": 4,
+  "due": ["weekly"],
+  "running": [ { "schedule": "checkin", "agent": "claude", "started_at": "2026-09-03T09:56:05+02:00" } ],
+  "last_review": { "file": "...", "schedule": "checkin", "window_start": "2026-08-30",
+                   "window_end": "2026-09-03", "advisors": ["coach"], "generated_at": "..." },
+  "schedules": [ { "...": "same objects as schedules --json" } ],
+  "journal_dir": "/home/me/Journal"
+}
+```
+
+- `today.file` is `null` when nothing has been written today; `mood` and `sleep` are `null` when unset.
+- `streak_days` counts consecutive days with a day file, ending today, or yesterday when today is
+  still empty. Private days count.
+- `due` lists enabled schedules whose cadence has elapsed. `running` lists reviews in progress
+  (a marker whose process has died is discarded). `last_review` is `null` before the first note.
+
+- `state_dir` is the resolved state root, including XDG or `OMAJOURNAL_STATE_DIR` overrides.
+- `config` includes the display/settings values consumed by the panel; adapter commands are omitted.
+- `results` contains the latest completed outcome per schedule, sorted newest first. `outcome`
+  is `ready`, `refused`, or `failed`; `exit_code` is the CLI code (0/2/1). `message` contains
+  a summary or coverage warning, never entry text or model output. `file` is the note path on
+  success, or null when no note was written. A busy-lock refusal leaves the active run alone.
+
+## `journal edit <date|file> [--detach]`
+
+Opens an existing day or a file inside the journal/config roots, without appending a section.
+Symlink targets must remain inside those roots. Prints the resolved path; exits 2 for a
+missing file. Both foreground and detached editor exits use the normal git commit policy.
+
+## `journal reviews list --json`
+
+Newest first. Frontmatter only; the body is not read.
+
+```json
+[ { "file": "/home/me/Journal/reviews/2026-09-03-weekly.md", "schedule": "weekly",
+    "window_start": "2026-08-28", "window_end": "2026-09-03",
+    "advisors": ["critic", "patterns", "summary"], "generated_at": "2026-09-03T09:57:29+02:00" } ]
+```
+
+## `journal reviews show <file|date-schedule> --json`
+
+The list object plus `sections`, one per `## ` heading in order. Exit 2 if the note does not exist.
+
+```json
+{ "file": "...", "schedule": "weekly", "...": "...",
+  "sections": [ { "advisor": "Critic", "body": "..." }, { "advisor": "Patterns", "body": "..." } ] }
+```
+
+## `journal set-fm <date> <key> <value>`
+
+Prints the file path. Creates a frontmatter-only day file when the day has none. `mood` must be
+1 to 10, `sleep` 0 to 24 hours with one decimal, `private` `true` or `false`; `date` cannot be set.
+
 ## Review notes
 
 Not a `--json` command, but a stable file format under `<journal_dir>/reviews/<window_end>-<schedule>.md`:

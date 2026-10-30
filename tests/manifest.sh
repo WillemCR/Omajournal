@@ -18,5 +18,5 @@ for k in $(jq -r '.kinds[]' "$m"); do
   assert_fail bash -c '[[ "$1" == /* || "$1" == *..* ]]' _ "$ep"
   assert_ok test -f "$ROOT/$ep"
 done
-assert_eq "" "$(find "$ROOT" -path "$ROOT/.git" -prune -o -path "$ROOT/tests/.tmp" -prune -o -type l -print)" "no symlinks in the plugin folder"
+assert_eq "" "$(find "$ROOT" -path "$ROOT/.git" -prune -o -path "$ROOT/tests/.tmp" -prune -o -path "$ROOT/eval/runs" -prune -o -type l -print)" "no symlinks in the plugin folder"
 report

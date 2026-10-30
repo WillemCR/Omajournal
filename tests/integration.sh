@@ -19,6 +19,7 @@ fresh_home
 assert_eq 2 "$rc" "empty journal refuses with exit 2"
 assert_match 'no entries' "$(cat "$HOME/err")" "refusal message"
 assert_fail test -e "$HOME/Journal/reviews"
+assert_eq refused "$("$J" status --json | jq -r ' .results[0].outcome')" "status: empty review reports refusal"
 
 # --- three fake entries, then review weekly --now with stub agent
 fresh_home
@@ -83,6 +84,7 @@ printf '\n[agents.bad]\ncommand = "exit 3"\n' >>"$HOME/.config/omajournal/config
 OMAJOURNAL_AGENT=bad "$J" review checkin --now >/dev/null 2>&1; assert_eq 1 "$?" "failing agent exits 1"
 assert_fail test -e "$HOME/Journal/reviews/2026-09-03-checkin.md"
 assert_fail test -e "$HOME/.local/state/omajournal/last-run/checkin.txt"
+assert_eq failed "$("$J" status --json | jq -r '.results[0].outcome')" "status: failed review is persisted"
 assert_match 'exit=3 .*FAILED' "$(cat "$HOME/.local/state/omajournal/log.txt")" "failure logged"
 
 # --- word targets: schedule beats advisor beats config default (stub echoes the prompt)
@@ -151,6 +153,87 @@ assert_eq 8 "$("$J" templates --json | jq length)" "templates --json count"
 # --- interaction without name and without tty fails cleanly
 fresh_home
 "$J" new interaction </dev/null >/dev/null 2>&1; assert_eq 1 "$?" "interaction needs --name without tty"
+
+# --- Phase 2 surface: status, set-fm, reviews, advisors enable/disable, open --detach
+fresh_home
+st=$("$J" status --json)
+assert_eq 0 "$(jq '.today.entries' <<<"$st")" "status: empty day has 0 entries"
+assert_eq null "$(jq '.today.file' <<<"$st")" "status: empty day has no file"
+assert_eq '["checkin","weekly"]' "$(jq -c '.due' <<<"$st")" "status: never-run schedules are due"
+assert_eq 0 "$(jq '.streak_days' <<<"$st")" "status: streak 0 on an empty journal"
+"$J" set-fm 2026-09-03 mood 6 >/dev/null
+"$J" set-fm 2026-09-03 sleep 7.5 >/dev/null
+assert_match $'^---\ndate: 2026-09-03\nprivate: false\nmood: 6\nsleep: 7.5\n---$' "$(cat "$HOME/Journal/2026/09/2026-09-03.md")" "set-fm creates frontmatter-only day and appends keys"
+"$J" set-fm 2026-09-03 mood 7 >/dev/null
+assert_eq 1 "$(grep -c '^mood:' "$HOME/Journal/2026/09/2026-09-03.md")" "set-fm replaces in place"
+"$J" set-fm 2026-09-03 sleep 24.1 >/dev/null 2>&1; assert_eq 1 "$?" "set-fm rejects sleep over 24 hours"
+"$J" set-fm 2026-09-03 extra $'x\nprivate: true' >/dev/null 2>&1; assert_eq 1 "$?" "set-fm rejects injected frontmatter lines"
+"$J" set-fm 2026-09-03 mood 11 >/dev/null 2>&1; assert_eq 1 "$?" "set-fm rejects mood 11"
+"$J" set-fm 2026-09-03 private yes >/dev/null 2>&1; assert_eq 1 "$?" "set-fm private wants true/false"
+"$J" set-fm 2026-09-03 date 2026-01-01 >/dev/null 2>&1; assert_eq 1 "$?" "set-fm refuses date"
+OMAJOURNAL_NOW=2026-09-02T08:00:00+00:00 "$J" open >/dev/null
+"$J" new note >/dev/null
+st=$("$J" status --json)
+assert_eq 1 "$(jq '.today.entries' <<<"$st")" "status: entry count"
+assert_eq 7 "$(jq '.today.mood' <<<"$st")" "status: mood from frontmatter"
+assert_eq 2 "$(jq '.streak_days' <<<"$st")" "status: streak counts consecutive day files"
+assert_eq '[]' "$(jq -c '.running' <<<"$st")" "status: nothing running"
+"$J" review checkin --now >/dev/null 2>&1
+assert_eq ready "$("$J" status --json | jq -r '.results[0].outcome')" "status: successful review replaces previous outcome"
+assert_eq checkin "$("$J" status --json | jq -r '.last_review.schedule')" "status: last_review after a run"
+assert_eq '["weekly"]' "$("$J" status --json | jq -c '.due')" "status: checkin no longer due"
+assert_eq 1 "$("$J" reviews list --json | jq length)" "reviews list --json"
+assert_eq '["coach"]' "$("$J" reviews list --json | jq -c '.[0].advisors')" "reviews list parses advisors array"
+shown=$("$J" reviews show 2026-09-03-checkin --json)
+assert_eq Coach "$(jq -r '.sections[0].advisor' <<<"$shown")" "reviews show splits sections"
+assert_eq 2026-08-30 "$(jq -r '.window_start' <<<"$shown")" "reviews show carries frontmatter"
+"$J" reviews show 2026-01-01-weekly >/dev/null 2>&1; assert_eq 2 "$?" "reviews show missing note refuses"
+"$J" advisors disable coach >/dev/null
+assert_eq false "$("$J" advisors --json | jq '.[] | select(.id=="coach") | .enabled')" "advisors disable"
+"$J" advisors enable coach >/dev/null
+assert_eq true "$("$J" advisors --json | jq '.[] | select(.id=="coach") | .enabled')" "advisors enable"
+"$J" advisors disable nope >/dev/null 2>&1; assert_eq 1 "$?" "advisors disable unknown id"
+printf '\n[agents.slow]\ncommand = "sleep 4; cat {prompt_file} > {output_file}"\n' >>"$HOME/.config/omajournal/config.toml"
+( OMAJOURNAL_AGENT=slow "$J" review weekly --now >/dev/null 2>&1 & ); sleep 0.5
+assert_eq weekly "$("$J" status --json | jq -r '.running[0].schedule')" "status: running marker while the agent works"
+"$J" review weekly --now >/dev/null 2>"$HOME/err"; assert_eq 2 "$?" "concurrent review refused"
+assert_match 'already running' "$(cat "$HOME/err")" "duplicate review explains lock"
+sleep 4
+assert_eq '[]' "$("$J" status --json | jq -c '.running')" "status: marker gone after the run"
+printf '#!/bin/sh\nsleep 1\n' >"$HOME/bin/slow-editor"
+chmod +x "$HOME/bin/slow-editor"
+"$J" config set editor "$HOME/bin/slow-editor" >/dev/null; "$J" git init >/dev/null
+before=$(date +%s%N); OMAJOURNAL_NO_EDITOR= "$J" open --detach --template note >/dev/null; after=$(date +%s%N)
+assert_ok test $(( (after - before) / 1000000 )) -lt 800
+sleep 2
+assert_eq "journal: 2026-09-03 note" "$(git -C "$HOME/Journal" log -1 --format=%s)" "open --detach commits after the editor exits"
+
+# Existing-file edits use the same editor/commit path without appending a template.
+count=$("$J" list --json | jq length)
+printf '#!/bin/sh\nprintf "\\nEdited existing entry.\\n" >> "$1"\n' >"$HOME/bin/edit-entry"
+chmod +x "$HOME/bin/edit-entry"
+"$J" config set editor "$HOME/bin/edit-entry" >/dev/null
+OMAJOURNAL_NO_EDITOR= "$J" edit 2026-09-03 >/dev/null
+assert_eq "$count" "$("$J" list --json | jq length)" "edit does not append an entry"
+assert_eq "journal: edit 2026-09-03" "$(git -C "$HOME/Journal" log -1 --format=%s)" "edit commits after editor exit"
+assert_match 'Edited existing entry' "$(cat "$HOME/Journal/2026/09/2026-09-03.md")" "edit launches configured editor"
+"$J" edit "$HOME/err" >/dev/null 2>&1; assert_eq 1 "$?" "edit rejects files outside journal/config"
+ln -s "$HOME/err" "$HOME/Journal/outside.md"
+"$J" edit "$HOME/Journal/outside.md" >/dev/null 2>&1; assert_eq 1 "$?" "edit rejects symlink escapes"
+"$J" edit 2026-01-01 >/dev/null 2>&1; assert_eq 2 "$?" "edit missing day refuses without creating it"
+
+# Automatic catch-up must not block detached capture on a model response.
+fresh_home
+"$J" config set reviews.catch_up_on_open auto >/dev/null
+printf '\n[agents.slow]\ncommand = "sleep 2; cat {prompt_file} > {output_file}"\n' >>"$HOME/.config/omajournal/config.toml"
+before=$(date +%s%N); OMAJOURNAL_AGENT=slow "$J" open --detach >/dev/null; after=$(date +%s%N)
+assert_ok test $(( (after - before) / 1000000 )) -lt 800
+# Wait for both schedules so test cleanup cannot race detached work.
+for attempt in {1..100}; do
+  [[ -f "$HOME/.local/state/omajournal/last-run/weekly.txt" ]] && break
+  sleep 0.1
+done
+assert_ok test -f "$HOME/Journal/reviews/2026-09-03-weekly.md"
 
 # --- hint
 assert_match 'o\.bind\("SUPER \+ SHIFT \+ J", "Journal", \{ launch = "journal open" \}\)' "$("$J" hint)" "hint prints bind line"

@@ -18,12 +18,12 @@ already have installed.
   other tool is a one-line command template.
 - Optional git: every save is a commit, so you (or an agent) can recover from any mess.
 
-This is Phase 1: the CLI. The Quickshell panel is Phase 2 and is gated on a design review;
-see `docs/phase-2-notes.md`.
+Phase 2 adds a Quickshell bar panel for daily capture, review status and reading.
+See `docs/phase-2-notes.md` for implemented features and remaining work.
 
 ## Install
 
-Requirements: bash 5, jq, GNU coreutils, git (only if you enable it), `notify-send`
+Requirements: bash 5, jq, GNU coreutils, util-linux (`setsid`, `flock`), git (only if you enable it), `notify-send`
 (optional), Omawrite (or any editor via `$EDITOR`). All present on a stock Omarchy install.
 
 ```sh
@@ -43,9 +43,26 @@ be a git repository with at least one commit; Omarchy clones it).
 Check the timer with `systemctl --user list-timers omajournal.timer`; turn it off with
 `systemctl --user disable --now omajournal.timer`.
 
-Enabling the plugin in the Omarchy shell (`omarchy plugin enable willemcr.omajournal`) is
-optional in Phase 1: the manifest's `service` entry point is a deliberate no-op stub, there
-because the manifest format requires one. The CLI works either way.
+The CLI works independently of the panel. To add the panel to your bar:
+
+```sh
+omarchy plugin enable willemcr.omajournal --section center
+```
+
+Click the journal pill to open Today; middle-click starts a new entry. Today includes
+mood 1–10, sleep in half-hour steps (typed values accept one decimal), a private-day toggle,
+and your template grid. Reviews shows schedules, elapsed running time, outcomes and notes;
+select a note to read it one advisor at a time or open it in your editor. Settings controls
+advisors, catch-up behavior and notifications.
+
+Tab/Shift+Tab moves through controls; Enter/Space activates buttons. Escape returns to the
+previous view or closes the panel. With the panel background focused, `n`, `r`, and `s`
+open capture, reviews, and settings. Ctrl+Left/Right switches neighboring bar panels.
+
+Reviews continue if the panel closes or the shell reloads. Results are shared between
+monitors and timer runs. A schedule can only run once at a time; failures remain visible
+until the next outcome for that schedule. Review previews display selectable plain Markdown.
+The full editor remains available for reading and writing.
 
 ## Hotkey
 
@@ -65,12 +82,18 @@ The tool never edits that file.
 
 ```
 journal open [--template T] [--date YYYY-MM-DD]   # today, appends a section, opens Omawrite
+journal open --detach                             # same, returns at once (the panel uses this)
+journal edit 2026-09-03 [--detach]                  # open existing day, no new section
 journal new interaction --name Sanne              # heading becomes "## 17:40 interaction @Sanne"
 journal list [--from D] [--to D] [--with NAME] [--template T] [--json]
 journal show 2026-09-03 [--json]
+journal set-fm 2026-09-03 mood 6                  # mood, sleep, private without the editor
+journal status --json                             # today, streak, due, running, last review
 journal review weekly --now                       # run a schedule regardless of cadence
 journal review --due                              # what the timer runs
+journal reviews list [--json] | show 2026-09-03-weekly [--json]
 journal templates | advisors | schedules [--json]
+journal advisors enable|disable coach
 journal config get journal_dir | set git.push always
 journal git init | status
 journal hint | setup [--uninstall]
@@ -89,6 +112,9 @@ documented in `docs/json.md`. `SKILL.md` tells a coding agent how to drive all o
   schedules/*.toml         # 2 shipped: weekly (7-day window, every 7), checkin (5 / 2)
 ~/.local/state/omajournal/
   last-run/<schedule>.txt  # ISO timestamp of the last successful run
+  running/<schedule>       # pid, agent, start while an agent runs (status ignores dead pids)
+  results/<schedule>.json   # latest ready/refused/failed outcome, no entry or agent-output text
+  locks/<schedule>          # flock prevents duplicate reviews from timer/terminal/panels
   notified/<schedule>.txt  # date of the last "review due" notification (one per day)
   log.txt                  # one line per action: timestamp, schedule, agent, exit code
 ~/Journal/                 # journal_dir, configurable
@@ -142,7 +168,7 @@ and everything under `reviews/`), refuses with exit 2 if there are none, warns i
 than `min_coverage` of the days have entries, builds one prompt (framing, language, empty
 dates, the entries, then one section per enabled advisor with its word target), runs the
 agent with a 10 minute timeout, and writes `reviews/<date>-<schedule>.md` with frontmatter
-and one `##` section per advisor. A failed agent run writes nothing. Word target precedence:
+and one `##` section per advisor. A failed agent run writes no review note; its outcome is available through `status --json`. Word target precedence:
 the schedule's `words_per_advisor`, then the advisor's own `words` (the shipped advisors set
 none), then `reviews.default_words_per_advisor`.
 
@@ -190,7 +216,7 @@ journal git init      # creates a repo in journal_dir if needed, sets git.enable
 journal git status
 ```
 
-With `commit_on_save = true` every editor exit commits as `journal: <date> <template>`;
+With `commit_on_save = true`, editor exits through `journal open` and `journal edit` commit as `journal: <date> <template>`;
 review notes commit as `journal: review <schedule> <date>`. `push = "if-remote"` pushes
 only when a remote is configured; `"always"` and `"never"` do what they say. If you have no
 git identity configured, commits use `omajournal <omajournal@localhost>`.
@@ -207,7 +233,7 @@ directory are left alone. Delete them yourself if you want them gone.
 
 ## Development
 
-The CLI is bash (about 900 lines of code plus as many of comments in `bin/journal`) plus jq. The spec suggested moving to
+The CLI is a single annotated Bash script (`bin/journal`) plus jq. The spec suggested moving to
 Go or Rust past roughly 600 lines. Bash won because Omarchy installs a plugin with a plain
 `git clone` and has no build hook, so a compiled binary would have to be committed or built
 by the user. The file is split into numbered sections and can be sourced for unit tests. If
@@ -215,8 +241,9 @@ it keeps growing, Go is the intended next step; the JSON shapes and file formats
 contract to preserve.
 
 ```sh
-tests/run.sh           # unit + integration + manifest checks (about 110 assertions)
+tests/run.sh           # unit + integration + manifest checks
 tests/run.sh --trace   # also runs the integration suite under strace
+bash tests/panel.sh    # live QML check; briefly opens an isolated panel on Wayland
 ```
 
 The `--trace` run resolves every `openat`/`mkdir`/`rename`/`unlink`/`symlink`/`chmod` call
@@ -226,6 +253,10 @@ and `journal_dir`, with `journal setup`'s two documented locations as the only a
 Last run: clean, 2026-09-03. The suite pins `TZ=UTC` and shadows `systemctl` with a no-op,
 because `systemctl --user` reaches the real user manager whatever `HOME` is; the trace
 cannot see that side effect either, so keep the stub if you touch `journal setup`.
+
+The panel check uses the installed Omarchy UI components and QtTest, a temporary journal,
+and a stub agent/editor. It exercises capture, keyboard focus, errors and review reading,
+and saves a panel image under `tests/.tmp/`. No real journal or shell configuration is changed.
 
 `tests/manifest.sh` mirrors the checks in Omarchy's `omarchy-plugin-validate` (required
 fields, `schemaVersion` as a number, id charset, no `omarchy.*` namespace, entry point
