@@ -266,7 +266,7 @@ The `--trace` run resolves every `openat`/`mkdir`/`rename`/`unlink`/`symlink`/`c
 (relative paths resolved against the decoded dirfd or the tracked per-process cwd) and
 fails if anything was written outside `~/.config/omajournal`, `~/.local/state/omajournal`
 and `journal_dir`, with `journal setup`'s two documented locations as the only allowance.
-Last run: clean, 2026-09-03. The suite pins `TZ=UTC` and shadows `systemctl` with a no-op,
+Last run: clean, 2026-09-03, before Phase 2; it needs `strace`, which skips the check when missing. The suite pins `TZ=UTC` and shadows `systemctl` with a no-op,
 because `systemctl --user` reaches the real user manager whatever `HOME` is; the trace
 cannot see that side effect either, so keep the stub if you touch `journal setup`.
 
