@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # =============================================================================
-# journal - the omajournal CLI (Phase 1), annotated edition.
+# journal - the omajournal CLI.
 #
-# This branch carries the same code as the main branch with comments added
-# for learning. Comments explain three things: WHAT a line does when the bash
-# is non-obvious, WHY a design choice was made, and WHERE the choice is
-# debatable (marked "TRADE-OFF"). docs/design-review.md collects the trade-offs
-# with concrete alternatives.
+# Comments explain three things: WHAT a line does when the bash is non-obvious,
+# WHY a design choice was made, and WHERE the choice is debatable (marked
+# "TRADE-OFF"). docs/design-review.md collects the trade-offs with concrete
+# alternatives.
 #
 # Reading order for the code: sections 1-6 below, top to bottom. Each command
 # the user types maps to one cmd_* function in section 4, 5 or 6; main() at the
