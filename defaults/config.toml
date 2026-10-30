@@ -18,6 +18,9 @@ min_coverage = 0.30            # warn if entries cover < 30% of window days
 catch_up_on_open = "prompt"    # "prompt" | "auto" | "never"
 default_words_per_advisor = 300
 
+[nudge]
+enabled = true                 # evening notification on days with nothing written
+
 [agent]
 default = "claude"             # key into [agents.*]
 

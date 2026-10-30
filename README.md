@@ -38,10 +38,12 @@ be a git repository with at least one commit; Omarchy clones it).
 
 - symlinks `~/.local/bin/journal` to the plugin's `bin/journal`;
 - writes `~/.config/systemd/user/omajournal.{service,timer}` and enables the timer
-  (`OnCalendar=*-*-* 09:00:00`, `Persistent=true`), which runs `journal review --due`.
+  (`OnCalendar=*-*-* 09:00:00`, `Persistent=true`), which runs `journal review --due`;
+- writes `~/.config/systemd/user/omajournal-nudge.{service,timer}` and enables the timer
+  (`OnCalendar=*-*-* 20:00:00`, not persistent), which runs `journal nudge`.
 
-Check the timer with `systemctl --user list-timers omajournal.timer`; turn it off with
-`systemctl --user disable --now omajournal.timer`.
+Check the timers with `systemctl --user list-timers 'omajournal*'`; turn them off with
+`systemctl --user disable --now omajournal.timer omajournal-nudge.timer`.
 
 The CLI works independently of the panel. To add the panel to your bar:
 
@@ -91,6 +93,7 @@ journal set-fm 2026-09-03 mood 6                  # mood, sleep, private without
 journal status --json                             # today, streak, due, running, last review
 journal review weekly --now                       # run a schedule regardless of cadence
 journal review --due                              # what the timer runs
+journal nudge                                     # notify if nothing is written today (evening timer)
 journal reviews list [--json] | show 2026-09-03-weekly [--json]
 journal templates | advisors | schedules [--json]
 journal advisors enable|disable coach
@@ -181,7 +184,15 @@ When you run `journal open` and a schedule is overdue, the CLI asks once whether
 over the full missed span (`catch_up_on_open = "prompt" | "auto" | "never"`). From a
 hotkey there is no terminal to ask on, so `prompt` sends a desktop notification naming the
 command instead, at most once per schedule per day; `auto` runs it regardless. The timer runs due schedules without asking.
-One catch-up run per schedule, never one per missed interval.
+One catch-up run per schedule, never one per missed interval. A gap longer than twice the
+schedule's `window_days` gets the normal window instead, so one new entry after two months
+away is not reviewed as 1 day of 60. Older entries stay in the journal but are not reviewed.
+
+### Nudge
+
+At 20:00, `journal nudge` sends one low-urgency notification if nothing is written today. A
+mood or an untouched template does not count as writing. If the machine is off at 20:00 it
+is skipped, not delayed. Turn it off with `journal config set nudge.enabled false`.
 
 ## Privacy
 

@@ -47,6 +47,7 @@ fresh_home() { # isolated HOME with config already materialised, editor stubbed,
   # setup scenario would disable a timer the developer actually uses. Shadow it.
   mkdir -p "$HOME/bin"; printf '#!/bin/sh\nexit 0\n' >"$HOME/bin/systemctl"; chmod +x "$HOME/bin/systemctl"
   printf '#!/bin/sh\nprintf "Written in the stub editor.\\n" >>"$1"\n' >"$HOME/bin/stub-editor"; chmod +x "$HOME/bin/stub-editor"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"$HOME/notify.log"\n' >"$HOME/bin/notify-send"; chmod +x "$HOME/bin/notify-send"
   export PATH="$HOME/bin:$PATH"
   "$J" templates >/dev/null 2>&1
   "$J" config set editor stub-editor >/dev/null

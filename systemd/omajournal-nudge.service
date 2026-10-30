@@ -1,0 +1,7 @@
+[Unit]
+Description=omajournal: notify if nothing is written today
+# `journal setup` fills in the absolute path of the journal script below.
+
+[Service]
+Type=oneshot
+ExecStart=__JOURNAL_BIN__ nudge

@@ -110,7 +110,7 @@ on the 10th covers eight days; the 3rd is reviewed twice. Harmless, and the spec
 overlap is fine, but `date_add "$(date_of "$lr")" 1` would make windows contiguous instead.
 Keeping it as specified.
 
-**Status:** kept as specified.
+**Status:** kept as specified, except that a gap longer than twice `window_days` now gets the normal window. After 52 days without an entry, the first new one would have been reviewed as 1 day of 53.
 
 ## 8. Same-day reviews overwrite each other
 

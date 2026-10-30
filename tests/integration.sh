@@ -61,6 +61,17 @@ OMAJOURNAL_NOW=2026-09-10T09:00:00+00:00 "$J" review weekly >/dev/null 2>&1; rc=
 assert_eq 0 "$rc" "due after 7 days runs without --now"
 assert_match 'window_start: 2026-09-03' "$(cat "$HOME/Journal/reviews/2026-09-10-weekly.md")" "catch-up window starts at last run"
 
+# --- catch-up: up to twice the window covers the gap, past that the normal window
+fresh_home
+"$J" new note >/dev/null
+"$J" review weekly --now >/dev/null 2>&1
+OMAJOURNAL_NOW=2026-09-17T09:00:00+00:00 "$J" new note >/dev/null
+OMAJOURNAL_NOW=2026-09-17T09:00:00+00:00 "$J" review weekly >/dev/null 2>&1
+assert_match 'window_start: 2026-09-03' "$(cat "$HOME/Journal/reviews/2026-09-17-weekly.md")" "14-day gap on a 7-day window covers the whole gap"
+OMAJOURNAL_NOW=2026-10-30T09:00:00+00:00 "$J" new note >/dev/null
+OMAJOURNAL_NOW=2026-10-30T09:00:00+00:00 "$J" review weekly >/dev/null 2>&1
+assert_match 'window_start: 2026-10-24' "$(cat "$HOME/Journal/reviews/2026-10-30-weekly.md")" "long gap falls back to the normal window"
+
 # --- private day excluded from the prompt (stub echoes the prompt into the note)
 fresh_home
 OMAJOURNAL_NOW=2026-09-02T08:00:00+00:00 "$J" open >/dev/null
@@ -278,6 +289,20 @@ OMAJOURNAL_AGENT=echo "$J" review weekly --now >/dev/null 2>&1
 note="$HOME/Journal/reviews/2026-09-03-weekly.md"
 assert_eq 0 "$(grep -c 'How it should work' "$note")" "untouched sections never reach the agent"
 
+# --- nudge: only on a day with nothing written
+fresh_home
+"$J" config set editor true >/dev/null
+"$J" nudge
+assert_match 'Nothing written today' "$(cat "$HOME/notify.log")" "nudge on an empty day, regardless of reviews.notify"
+assert_match '-u low' "$(cat "$HOME/notify.log")" "nudge is low urgency"
+assert_match 'nudge 2026-09-03' "$(cat "$HOME/.local/state/omajournal/log.txt")" "nudge logged"
+rm "$HOME/notify.log"; "$J" open >/dev/null; "$J" nudge
+assert_ok test -s "$HOME/notify.log"     # an untouched template is still nothing written
+rm "$HOME/notify.log"; printf 'Wrote something.\n' >>"$HOME/Journal/2026/09/2026-09-03.md"; "$J" nudge
+assert_fail test -e "$HOME/notify.log"
+rm "$HOME/Journal/2026/09/2026-09-03.md"; "$J" config set nudge.enabled false >/dev/null; "$J" nudge
+assert_fail test -e "$HOME/notify.log"
+
 # --- hint
 assert_match 'o\.bind\("SUPER \+ SHIFT \+ J", "Journal", \{ launch = "journal open" \}\)' "$("$J" hint)" "hint prints bind line"
 
@@ -287,9 +312,14 @@ fresh_home
 assert_ok test -L "$HOME/.local/bin/journal"
 assert_match "ExecStart=$J review --due" "$(cat "$HOME/.config/systemd/user/omajournal.service")" "service ExecStart"
 assert_match 'OnCalendar=\*-\*-\* 09:00:00' "$(cat "$HOME/.config/systemd/user/omajournal.timer")" "timer schedule"
+assert_match "ExecStart=$J nudge" "$(cat "$HOME/.config/systemd/user/omajournal-nudge.service")" "nudge ExecStart"
+assert_match 'OnCalendar=\*-\*-\* 20:00:00' "$(cat "$HOME/.config/systemd/user/omajournal-nudge.timer")" "nudge schedule"
+assert_fail grep -q Persistent "$HOME/.config/systemd/user/omajournal-nudge.timer"
 "$J" setup --uninstall >/dev/null 2>&1
 assert_fail test -e "$HOME/.local/bin/journal"
 assert_fail test -e "$HOME/.config/systemd/user/omajournal.timer"
+assert_fail test -e "$HOME/.config/systemd/user/omajournal-nudge.timer"
+assert_fail test -e "$HOME/.config/systemd/user/omajournal-nudge.service"
 assert_ok test -d "$HOME/.config/omajournal"
 
 report

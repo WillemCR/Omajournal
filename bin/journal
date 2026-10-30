@@ -74,11 +74,14 @@ log()    { mkdir -p "$STATE_DIR"; printf '%s %s\n' "$(now_iso)" "$*" >>"$STATE_D
 
 # Desktop notification, best effort. `|| true` because a missing D-Bus session
 # (timer runs, ssh) must never turn a successful review into a failure.
+desktop_notify() { # notify-send arguments
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send "$@" >/dev/null 2>&1 || true
+  fi
+}
 notify() { # title body
   [[ "${CFG[reviews.notify]:-true}" == "true" ]] || return 0
-  if command -v notify-send >/dev/null 2>&1; then
-    notify-send "$1" "$2" >/dev/null 2>&1 || true
-  fi
+  desktop_notify "$1" "$2"
 }
 
 # "Can I ask the user a question?" True when stdin is a terminal OR /dev/tty
@@ -968,6 +971,8 @@ run_agent() { # AGENT PROMPT_FILE OUTPUT_FILE RUNDIR -> exit code of the command
 # MODE decides the window: "now"/"due" use the schedule's window_days ending
 # today; "catchup" starts at the last run instead, so a missed span is covered
 # in one go (spec: "one catch-up run per schedule, not one per missed interval").
+# Past twice the window that stops making sense: one new entry after two months
+# away would be reviewed as 1 day of 60, so a long gap gets the normal window.
 # run_review NAME MODE(now|due|catchup) -> 0 ok, 2 refused, 1 error
 # A small result per schedule, with no entry or agent-output text.
 review_result() { # SCHEDULE OUTCOME CODE MESSAGE [FILE]
@@ -991,7 +996,9 @@ run_review() (
   [[ "${SCH[enabled]:-true}" != "false" ]] || { warn "schedule '$name' is disabled"; return 2; }
   lr=$(last_run "$name"); end=$(today)
   start=$(date_add "$end" "-$(( SCH[window_days] - 1 ))")   # 7-day window = today and 6 days back
-  if [[ "$mode" == "catchup" && -n "$lr" ]]; then start=$(date_of "$lr"); fi
+  if [[ "$mode" == "catchup" && -n "$lr" ]] && (( $(days_between "$lr" "$end") <= 2 * SCH[window_days] )); then
+    start=$(date_of "$lr")
+  fi
   [[ "$start" > "$end" ]] && start="$end"    # string compare works for ISO dates
   ndays=$(( $(days_between "$start" "$end") + 1 ))
 
@@ -1282,6 +1289,17 @@ run_catch_up() { # CONTEXT -> runs due schedules per catch_up_on_open
   done
 }
 
+# `journal nudge`: what the evening timer runs. One low-urgency notification on
+# a day with nothing written. It has its own switch because reviews.notify is
+# about review results. The timer is not Persistent, so a laptop that was
+# closed at 20:00 does not nag about yesterday the next morning.
+cmd_nudge() {
+  [[ "${CFG[nudge.enabled]:-true}" != "false" ]] || return 0
+  has_writing "$(entry_path "$(today)")" && return 0
+  desktop_notify -u low "Journal" "Nothing written today."
+  log "nudge $(today)"
+}
+
 # ---------------------------------------------------------------- 6. git, setup, hint
 
 # Git is opt-in twice over: the config flag AND an actual repo must both be
@@ -1373,9 +1391,10 @@ cmd_setup() {
   echo "journal setup writes outside the journal roots, on purpose and only here:" >&2
   if (( uninstall )); then
     if command -v systemctl >/dev/null 2>&1; then
-      systemctl --user disable --now omajournal.timer >/dev/null 2>&1 || true
+      systemctl --user disable --now omajournal.timer omajournal-nudge.timer >/dev/null 2>&1 || true
     fi
-    rm -f "$unitdir/omajournal.service" "$unitdir/omajournal.timer"; echo "  removed $unitdir/omajournal.{service,timer}" >&2
+    rm -f "$unitdir"/omajournal.{service,timer} "$unitdir"/omajournal-nudge.{service,timer}
+    echo "  removed $unitdir/omajournal.{service,timer} and omajournal-nudge.{service,timer}" >&2
     command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1 || true
     # Only remove the symlink if it is OURS (points at this script), never a
     # `journal` the user installed from somewhere else.
@@ -1397,14 +1416,18 @@ EOF
     mkdir -p "$unitdir"
     # The service unit needs an absolute ExecStart; substitute the real path
     # of this script. `|` as the sed delimiter because the path contains `/`.
-    sed "s|__JOURNAL_BIN__|$SCRIPT_PATH|" "$PLUGIN_DIR/systemd/omajournal.service" >"$unitdir/omajournal.service"
-    cp "$PLUGIN_DIR/systemd/omajournal.timer" "$unitdir/omajournal.timer"
-    echo "  $unitdir/omajournal.service, omajournal.timer (daily 09:00, Persistent=true)" >&2
+    local unit
+    for unit in omajournal omajournal-nudge; do
+      sed "s|__JOURNAL_BIN__|$SCRIPT_PATH|" "$PLUGIN_DIR/systemd/$unit.service" >"$unitdir/$unit.service"
+      cp "$PLUGIN_DIR/systemd/$unit.timer" "$unitdir/$unit.timer"
+    done
+    echo "  $unitdir/omajournal.{service,timer} (reviews, daily 09:00, Persistent=true)" >&2
+    echo "  $unitdir/omajournal-nudge.{service,timer} (nothing-written reminder, daily 20:00)" >&2
     if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1; then
-      systemctl --user enable --now omajournal.timer >/dev/null 2>&1 && echo "  timer enabled: systemctl --user list-timers omajournal.timer" >&2 \
-        || warn "could not enable omajournal.timer (run: systemctl --user enable --now omajournal.timer)"
-    else warn "systemd --user not reachable; enable later with: systemctl --user enable --now omajournal.timer"; fi
-    echo "  disable with: systemctl --user disable --now omajournal.timer" >&2
+      systemctl --user enable --now omajournal.timer omajournal-nudge.timer >/dev/null 2>&1 && echo "  timers enabled: systemctl --user list-timers 'omajournal*'" >&2 \
+        || warn "could not enable the timers (run: systemctl --user enable --now omajournal.timer omajournal-nudge.timer)"
+    else warn "systemd --user not reachable; enable later with: systemctl --user enable --now omajournal.timer omajournal-nudge.timer"; fi
+    echo "  disable with: systemctl --user disable --now omajournal.timer omajournal-nudge.timer" >&2
   fi
   log "setup path=$do_path timer=$do_timer"
 }
@@ -1421,6 +1444,7 @@ journal $VERSION - local-first Markdown journal with agent-run reviews
   journal set-fm <date> <key> <value>                         mood, sleep, private without the editor
   journal status --json                                       today, streak, due, running, last review
   journal review <schedule> [--now] | --due
+  journal nudge                                               notify if nothing is written today (evening timer)
   journal reviews list [--json] | show <file|date-schedule> [--json]
   journal templates [--json] | advisors [--json] | schedules [--json]
   journal advisors enable|disable <id>
@@ -1452,6 +1476,7 @@ main() {
     list) cmd_list "$@" ;;
     show) cmd_show "$@" ;;
     review) cmd_review "$@" ;;
+    nudge) cmd_nudge ;;
     reviews) cmd_reviews "$@" ;;
     status) cmd_status "$@" ;;
     set-fm) cmd_set_fm "$@" ;;
