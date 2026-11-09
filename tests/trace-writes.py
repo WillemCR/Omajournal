@@ -23,6 +23,7 @@ import re, sys, os
 log, initial_cwd = sys.argv[1], sys.argv[2]
 cwd = {}            # pid -> cwd
 writes = set()
+pending = {}
 line_re = re.compile(r'^(\d+)\s+(\w+)\((.*)\)\s+=\s+(-?\d+|\?)')
 str_re = re.compile(r'"((?:[^"\\]|\\.)*)"')
 fd_re = re.compile(r'(?:^|,\s*)(\d+)<([^>]*)>')
@@ -36,6 +37,15 @@ def resolve(pid, args, path, argidx_hint=None):
     return os.path.join(cwd_of(pid), path)
 
 for line in open(log, errors='replace'):
+    # Concurrent children can split one syscall over two interleaved lines.
+    unfinished = re.match(r'^(\d+)\s+(.*) <unfinished \.\.\.>\s*$', line)
+    if unfinished:
+        pending[unfinished.group(1)] = unfinished.group(2)
+        continue
+    resumed = re.match(r'^(\d+)\s+<\.\.\. \w+ resumed>(.*)$', line)
+    if resumed:
+        pid = resumed.group(1)
+        line = f'{pid} {pending.pop(pid)}{resumed.group(2)}'
     m = line_re.match(line)
     if not m: continue
     pid, call, args, ret = m.group(1), m.group(2), m.group(3), m.group(4)

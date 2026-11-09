@@ -63,7 +63,9 @@ open capture, reviews, and settings. Ctrl+Left/Right switches neighboring bar pa
 
 Reviews continue if the panel closes or the shell reloads. Results are shared between
 monitors and timer runs. A schedule can only run once at a time; failures remain visible
-until the next outcome for that schedule. Review previews display selectable plain Markdown.
+until the next outcome for that schedule. Today shows failures and reviews from the last
+three days; Reviews shows every outcome, refusals included. A schedule only reads as due when
+it has writing to review. Review previews display selectable plain Markdown.
 The full editor remains available for reading and writing.
 
 ## Hotkey
@@ -76,7 +78,17 @@ prints the line to add to `~/.config/hypr/bindings.lua`:
 
 ```lua
 o.bind("SUPER + SHIFT + J", "Journal", { launch = "journal open" })
+o.bind("SUPER + SHIFT + R", "Journal note", "journal add --prompt")
 ```
+
+and, for the panel, these two. The unbind frees the key from the stock Obsidian launcher:
+
+```lua
+hl.unbind("SUPER + SHIFT + O")
+o.bind("SUPER + SHIFT + O", "Journal panel", "omarchy-shell shell toggle willemcr.omajournal")
+```
+
+`SUPER+SHIFT+R` asks for one line and saves it as a `note` entry, without opening the editor.
 
 The tool never edits that file.
 
@@ -87,6 +99,7 @@ journal open [--template T] [--date YYYY-MM-DD]   # today, appends a section, op
 journal open --detach                             # same, returns at once (the panel uses this)
 journal edit 2026-09-03 [--detach]                  # open existing day, no new section
 journal new interaction --name Sanne              # heading becomes "## 17:40 interaction @Sanne"
+journal add "called the bank, sorted"             # a note entry, no editor; --prompt asks in a menu
 journal list [--from D] [--to D] [--with NAME] [--template T] [--json]
 journal show 2026-09-03 [--json]
 journal set-fm 2026-09-03 mood 6                  # mood, sleep, private without the editor
@@ -150,7 +163,8 @@ private: false   # true = excluded from every review
 ```
 
 Templates use `{{date}}`, `{{time}}` and `{{name}}` (interaction asks for the name if you
-do not pass `--name`). A template with its own frontmatter block provides the day's
+do not pass `--name`). Names are trimmed and must fit on one line; an interaction needs
+a nonblank name. A template with its own frontmatter block provides the day's
 frontmatter on the first entry of the day; later entries append only their section.
 
 A section still holding exactly its template is not an entry: it is left out of `list`,
@@ -259,20 +273,25 @@ contract to preserve.
 ```sh
 tests/run.sh           # unit + integration + manifest checks
 tests/run.sh --trace   # also runs the integration suite under strace
-bash tests/panel.sh    # live QML check; briefly opens an isolated panel on Wayland
+bash tests/panel.sh    # offscreen QML check; does not open a desktop panel
 ```
 
-The `--trace` run resolves every `openat`/`mkdir`/`rename`/`unlink`/`symlink`/`chmod` call
-(relative paths resolved against the decoded dirfd or the tracked per-process cwd) and
-fails if anything was written outside `~/.config/omajournal`, `~/.local/state/omajournal`
-and `journal_dir`, with `journal setup`'s two documented locations as the only allowance.
-Last run: clean, 2026-09-03, before Phase 2; it needs `strace`, which skips the check when missing. The suite pins `TZ=UTC` and shadows `systemctl` with a no-op,
+The `--trace` run checks filesystem writes recorded during the integration suite,
+including syscalls split across log lines. Relative paths are resolved against the
+decoded dirfd or tracked per-process cwd. It fails on observed writes outside
+`~/.config/omajournal`, `~/.local/state/omajournal` and `journal_dir`, allowing
+`journal setup`'s two documented locations and the harness's scratch paths, `/dev`,
+`/proc` and `/tmp`. Tracing, test or parser failures also fail the audit.
+Last working-tree run: clean, 2026-11-09. It needs `strace`; when missing, the audit
+reports that it was skipped. The suite pins `TZ=UTC` and shadows `systemctl` with a no-op,
 because `systemctl --user` reaches the real user manager whatever `HOME` is; the trace
 cannot see that side effect either, so keep the stub if you touch `journal setup`.
 
 The panel check uses the installed Omarchy UI components and QtTest, a temporary journal,
-and a stub agent/editor. It exercises capture, keyboard focus, errors and review reading,
-and saves a panel image under `tests/.tmp/`. No real journal or shell configuration is changed.
+and a stub agent/editor. It renders offscreen, replacing the desktop layer-surface window
+with a test stand-in so it cannot take desktop focus. It exercises capture, keyboard focus,
+errors and review reading, and saves a panel image under `tests/.tmp/`. The real layer-surface
+window is not covered. No real journal or shell configuration is changed.
 
 `tests/manifest.sh` mirrors the checks in Omarchy's `omarchy-plugin-validate` (required
 fields, `schemaVersion` as a number, id charset, no `omarchy.*` namespace, entry point

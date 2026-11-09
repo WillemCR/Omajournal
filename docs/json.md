@@ -73,6 +73,7 @@ values `null`, everything else strings. Exit 2 if there is no file for that date
     "words_per_advisor": 300,
     "last_run": "2026-09-03T09:15:00+02:00",
     "due": false,
+    "reviewable": false,
     "next_due": "2026-09-10",
     "file": "/home/me/.config/omajournal/schedules/weekly.toml"
   }
@@ -80,7 +81,9 @@ values `null`, everything else strings. Exit 2 if there is no file for that date
 ```
 
 `due` is computed against today: `true` when never run or when
-`today - date(last_run) >= cadence_days`. `next_due` is `null` when never run.
+`today - date(last_run) >= cadence_days`. `reviewable` is `true` when a due schedule has
+writing outside private days in the window a scheduled run would cover; it is always `false`
+when not due. `next_due` is `null` when never run.
 
 ## `journal status --json`
 
@@ -108,6 +111,7 @@ The one call a panel polls. Everything is derived from files on each call.
 
 - `today.file` is `null` when nothing has been written today; `mood` and `sleep` are `null` when unset.
 - `today.entries` counts written sections only, so `today.file` can exist while `entries` is 0.
+- `due` lists enabled schedules that are both `due` and `reviewable`. A due schedule with nothing to review is left out.
 - `streak_days` counts consecutive days with something written, ending today, or yesterday when
   today is still empty. Private days count. A day with only a mood or an untouched template does not.
 - `due` lists enabled schedules whose cadence has elapsed. `running` lists reviews in progress

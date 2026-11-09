@@ -39,7 +39,11 @@ assert_fail() { if "$@"; then FAIL=$((FAIL + 1)); echo "FAIL: expected failure: 
 # the prompt to the output file is registered and made the default.
 # The clock is pinned via OMAJOURNAL_NOW unless the caller already set it.
 fresh_home() { # isolated HOME with config already materialised, editor stubbed, catch-up off
-  export HOME; HOME=$(mktemp -d "$ROOT/tests/.tmp/home.XXXXXX")
+  # Stop here if there is no scratch HOME: an empty one turns every path below
+  # into a write to the real root directory.
+  mkdir -p "$ROOT/tests/.tmp" && HOME=$(mktemp -d "$ROOT/tests/.tmp/home.XXXXXX") && [[ -d "$HOME" ]] \
+    || { echo "fresh_home: could not create a scratch HOME" >&2; exit 1; }
+  export HOME
   export OMAJOURNAL_NOW="${OMAJOURNAL_NOW:-2026-09-03T09:15:00+00:00}"
   unset OMAJOURNAL_NO_EDITOR
   unset XDG_CONFIG_HOME XDG_STATE_HOME OMAJOURNAL_CONFIG_DIR OMAJOURNAL_STATE_DIR

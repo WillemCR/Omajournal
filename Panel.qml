@@ -7,6 +7,7 @@ import QtQuick.Controls as QQC
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui as Ui
 
 Ui.Panel {
@@ -19,7 +20,7 @@ Ui.Panel {
   readonly property string journalBin: decodeURIComponent(Qt.resolvedUrl("bin/journal").toString().replace(/^file:\/\//, ""))
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property color foreground: root.barForeground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.alpha(foreground, 0.65)
 
   property var status: null
@@ -141,6 +142,7 @@ Ui.Panel {
   // Process exit and pipe completion can arrive in either order.
   component Command: Process {
     id: proc
+    property bool didStart: false
     property int code: -1
     property bool outDone: false
     property bool errDone: false
@@ -148,7 +150,13 @@ Ui.Panel {
     function finish() {
       if (code !== -1 && outDone && errDone) finished(code, out.text.trim(), err.text.trim())
     }
-    onStarted: { code = -1; outDone = false; errDone = false }
+    onStarted: { didStart = true; code = -1; outDone = false; errDone = false }
+    onRunningChanged: if (!running) {
+      // Failed starts emit neither exited nor stream completion.
+      var failedToStart = !didStart
+      didStart = false
+      if (failedToStart) finished(1, "", "Could not start journal. Check that " + command[0] + " is executable.")
+    }
     onExited: function(exitCode) { code = exitCode; finish() }
     stdout: StdioCollector { id: out; waitForEnd: true; onStreamFinished: { proc.outDone = true; proc.finish() } }
     stderr: StdioCollector { id: err; waitForEnd: true; onStreamFinished: { proc.errDone = true; proc.finish() } }
@@ -165,6 +173,13 @@ Ui.Panel {
   }
   function isRunning(name) { for (var i = 0; i < running.length; i++) if (running[i].schedule === name) return true; return false }
   function isDue(name) { return due.indexOf(name) >= 0 }
+  // Reviews lists every outcome. Today only what needs a look: failures, and
+  // reviews from the last few days. A refusal means there was nothing to do.
+  function showResult(r) {
+    if (isRunning(r.schedule)) return false
+    if (view === "reviews" || r.outcome === "failed") return true
+    return r.outcome === "ready" && Date.parse(todayDate) - Date.parse(r.generated_at.slice(0, 10)) < 3 * 86400000
+  }
 
   onOpenedChanged: {
     if (opened) { root.nameFor = ""; root.refresh(); Qt.callLater(function() { keyCatcher.forceActiveFocus() }) }
@@ -211,6 +226,7 @@ Ui.Panel {
   }
   Command {
     id: actionProc
+    objectName: "journalActionProcess"
     property bool closeAfter: false
     onFinished: function(code, output, message) {
       if (code !== 0) root.actionError = message || "journal exited " + code
@@ -382,9 +398,7 @@ Ui.Panel {
 
           // Review outcomes also include runs started by the timer or another panel.
           Repeater {
-            model: root.note || root.view === "settings" ? [] : root.results.filter(function(r) {
-              return !root.isRunning(r.schedule) && (root.view === "reviews" || r.outcome !== "ready")
-            })
+            model: root.note || root.view === "settings" ? [] : root.results.filter(root.showResult)
             delegate: Column {
               required property var modelData
               width: column.width
@@ -399,6 +413,7 @@ Ui.Panel {
                 font.pixelSize: Style.font.bodySmall
               }
               Action {
+                objectName: "read-" + modelData.schedule
                 visible: modelData.file !== null
                 text: "Read review"
                 bordered: true
@@ -719,7 +734,7 @@ Ui.Panel {
               selectByMouse: true
               wrapMode: TextEdit.Wrap
               color: root.foreground
-              selectionColor: Style.selectionFillFor(root.foreground, Color.accent)
+              selectionColor: Style.selectionFillFor(root.foreground, Commons.Color.accent)
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
               Accessible.name: "Advisor review"

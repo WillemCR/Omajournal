@@ -527,7 +527,7 @@ render_template() { # FILE DATE TIME NAME -> body (frontmatter stripped) with pl
   if fm_has "$f"; then out=$(awk 'NR==1{next} f{print;next} $0=="---"{f=1}' "$f"); else out=$(cat "$f"); fi
   # `${var//pattern/replacement}` replaces ALL occurrences. Braces are escaped
   # because `{` is special in bash patterns.
-  out="${out//\{\{date\}\}/$2}"; out="${out//\{\{time\}\}/$3}"; out="${out//\{\{name\}\}/$4}"
+  out="${out//\{\{date\}\}/$2}"; out="${out//\{\{time\}\}/$3}"; out="${out//\{\{name\}\}/"$4"}"
   printf '%s\n' "$out"
 }
 
@@ -558,7 +558,11 @@ append_entry() { # DATE TEMPLATE NAME TIME -> path
   file=$(entry_path "$date")
   mkdir -p "$(dirname "$file")"
   [[ -f "$file" ]] || render_frontmatter "$tfile" "$date" >"$file"
-  if [[ "$(scan_sections "$file" last)" == "$tpl"$'\t'"$name" ]]; then printf '%s\n' "$file"; return 0; fi
+  if [[ "$(scan_sections "$file" last)" == "$tpl"$'\t'"$name" ]]; then
+    # Editors may omit the final newline; quick capture must stay below the heading.
+    [[ -z "$(tail -c 1 "$file")" ]] || printf '\n' >>"$file"
+    printf '%s\n' "$file"; return 0
+  fi
   heading="## $time $tpl"; [[ -n "$name" ]] && heading+=" @$name"
   # `{ ...; } >>file` groups the two writes into one append.
   { printf '\n%s\n' "$heading"; render_template "$tfile" "$date" "$time" "$name"; } >>"$file"
@@ -602,12 +606,15 @@ cmd_open() {
   done
   [[ -z "$date" ]] && date=$(today)
   valid_date "$date" || die "invalid date '$date' (want YYYY-MM-DD)"
+  name=$(trim "$name")
   if [[ "$tpl" == "interaction" && -z "$name" ]]; then
     # Only the interaction template needs a name. Ask on the terminal if there
     # is one; from a keybind there is not, and we fail rather than guess.
     if has_tty; then read -r -p "Interaction with whom? @" name </dev/tty; fi
+    name=$(trim "$name")
     [[ -n "$name" ]] || die "interaction needs --name (or a terminal to ask)"
   fi
+  [[ "$name" != *$'\n'* && "$name" != *$'\r'* ]] || die "name must be one line"
   time=$(now_hm)
   file=$(append_entry "$date" "$tpl" "$name" "$time")
   log "open $date $tpl${name:+ @$name}"
@@ -654,6 +661,28 @@ cmd_edit() {
 cmd_new() {
   local tpl="${1:-}"; [[ -n "$tpl" && "$tpl" != -* ]] || die "usage: journal new <template> [--name N]"
   shift; cmd_open --template "$tpl" "$@"
+}
+
+# `journal add`: one thought, no editor. --prompt asks through the Omarchy menu,
+# which is what the hotkey runs, and confirms with a notification because a
+# hotkey has no terminal. The text goes under the section append_entry makes or
+# reuses, so a note waiting at the end of the file is filled rather than left.
+cmd_add() {
+  local text="$*" prompted=0 date file
+  if [[ "$text" == "--prompt" ]]; then
+    prompted=1
+    command -v omarchy-menu-input >/dev/null 2>&1 || die "add --prompt needs omarchy-menu-input"
+    text=$(omarchy-menu-input "Journal" --width 600) || refuse "nothing written"
+  fi
+  text=$(trim "$text")
+  [[ -n "$text" ]] || refuse 'nothing written (usage: journal add "text" | --prompt)'
+  date=$(today)
+  file=$(append_entry "$date" note "" "$(now_hm)")
+  printf '%s\n' "$text" >>"$file"
+  log "add $date note"
+  git_commit_if "journal: $date note"
+  if (( prompted )); then desktop_notify -u low "Journal" "Saved to the journal."; fi
+  printf '%s\n' "$file"
 }
 
 # All day files, sorted, optionally within [FROM, TO]. `-prune` stops find
@@ -833,23 +862,50 @@ catch_up_decision() {
 coverage() { awk -v c="$1" -v w="$2" 'BEGIN { if (w <= 0) print "0.00"; else printf "%.2f\n", c / w }'; }
 below() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 < b + 0) }'; }   # a < b as an exit code
 
+# The first day a review of the loaded schedule covers. See run_review for the
+# meaning of MODE.
+window_start() { # SCHEDULE MODE END -> date
+  local lr start
+  lr=$(last_run "$1")
+  start=$(date_add "$3" "-$(( SCH[window_days] - 1 ))")   # 7-day window = today and 6 days back
+  if [[ "$2" == "catchup" && -n "$lr" ]] && (( $(days_between "$lr" "$3") <= 2 * SCH[window_days] )); then
+    start=$(date_of "$lr")
+  fi
+  [[ "$start" > "$3" ]] && start="$3"    # string compare works for ISO dates
+  printf '%s\n' "$start"
+}
+
+# Would a scheduled run of the loaded schedule have anything to send? A schedule
+# stays due until it succeeds, so "due" alone would announce reviews that can
+# only be refused. Same test as run_review: written and not private.
+has_reviewable() { # SCHEDULE
+  local end f
+  end=$(today)
+  while IFS= read -r f; do
+    if ! is_private "$f" && has_writing "$f"; then return 0; fi
+  done < <(entry_files "$(window_start "$1" catchup "$end")" "$end")
+  return 1
+}
+
 cmd_schedules() {
-  local n json=0 lr due nd
+  local n json=0 lr due nd reviewable
   [[ "${1:-}" == "--json" ]] && json=1
   schedule_names | while read -r n; do
     schedule_load "$n"; lr=$(last_run "$n")
     if is_due "$lr" "${SCH[cadence_days]}" "$(today)"; then due=true; else due=false; fi
     nd=""; [[ -n "$lr" ]] && nd=$(date_add "$(date_of "$lr")" "${SCH[cadence_days]}")
     if (( json )); then
+      reviewable=false
+      if [[ "$due" == true ]] && has_reviewable "$n"; then reviewable=true; fi
       # `--arg` passes a string, `--argjson` passes a JSON value (number,
       # boolean). Mixing them up is the usual cause of jq "invalid JSON" errors.
       jq -cn --arg name "$n" --arg file "${SCH[file]}" --argjson enabled "$([[ ${SCH[enabled]:-true} != false ]] && echo true || echo false)" \
         --argjson window "${SCH[window_days]}" --argjson cadence "${SCH[cadence_days]}" \
         --arg advisors "${SCH[advisors]:-}" --arg words "${SCH[words_per_advisor]:-}" \
-        --arg last "$lr" --argjson due "$due" --arg next "$nd" \
+        --arg last "$lr" --argjson due "$due" --argjson reviewable "$reviewable" --arg next "$nd" \
         '{name:$name, enabled:$enabled, window_days:$window, cadence_days:$cadence,
           advisors:($advisors|split(" ")|map(select(.!=""))), words_per_advisor:($words|tonumber? // null),
-          last_run:(if $last=="" then null else $last end), due:$due,
+          last_run:(if $last=="" then null else $last end), due:$due, reviewable:$reviewable,
           next_due:(if $next=="" then null else $next end), file:$file}'
     else
       printf '%-10s %s  window %sd  every %sd  advisors: %s  last: %s  %s\n' "$n" \
@@ -985,7 +1041,7 @@ review_result() { # SCHEDULE OUTCOME CODE MESSAGE [FILE]
 }
 
 run_review() (
-  local name="$1" mode="$2" start end lr d f files=() empty=() pcount=0 ndays cov
+  local name="$1" mode="$2" start end d f files=() empty=() pcount=0 ndays cov
   local specs="" id words agent rundir pf of rc note body found=0 ts advisors_json warning=""
   schedule_load "$name"
   # A shared lock covers timer, terminal and every monitor's panel.
@@ -993,12 +1049,7 @@ run_review() (
   exec 9>"$STATE_DIR/locks/$name"
   flock -n 9 || { warn "review '$name' is already running"; return 2; }
   [[ "${SCH[enabled]:-true}" != "false" ]] || { warn "schedule '$name' is disabled"; return 2; }
-  lr=$(last_run "$name"); end=$(today)
-  start=$(date_add "$end" "-$(( SCH[window_days] - 1 ))")   # 7-day window = today and 6 days back
-  if [[ "$mode" == "catchup" && -n "$lr" ]] && (( $(days_between "$lr" "$end") <= 2 * SCH[window_days] )); then
-    start=$(date_of "$lr")
-  fi
-  [[ "$start" > "$end" ]] && start="$end"    # string compare works for ISO dates
+  end=$(today); start=$(window_start "$name" "$mode" "$end")
   ndays=$(( $(days_between "$start" "$end") + 1 ))
 
   # Walk the window day by day. Three buckets: reviewable files, private days
@@ -1203,7 +1254,7 @@ cmd_status() {
     {today: {date: $date, file: (if $exists then $file else null end), entries: $entries, private: $private,
              mood: ($fm.mood // null), sleep: ($fm.sleep // null)},
      streak_days: $streak,
-     due: [$schedules[] | select(.due and .enabled) | .name],
+     due: [$schedules[] | select(.due and .enabled and .reviewable) | .name],
      running: $running,
      results: $results,
      state_dir: $state_dir,
@@ -1266,7 +1317,7 @@ run_catch_up() { # CONTEXT -> runs due schedules per catch_up_on_open
   for n in $(schedule_names); do
     schedule_load "$n"; [[ "${SCH[enabled]:-true}" != "false" ]] || continue
     lr=$(last_run "$n")
-    decision=$(catch_up_decision "$mode" "$(is_due "$lr" "${SCH[cadence_days]}" "$(today)" && echo 1 || echo 0)" "$tty")
+    decision=$(catch_up_decision "$mode" "$(is_due "$lr" "${SCH[cadence_days]}" "$(today)" && has_reviewable "$n" && echo 1 || echo 0)" "$tty")
     case "$decision" in
       skip) continue ;;
       notify)
@@ -1362,12 +1413,15 @@ cmd_hint() {
 Add this to ~/.config/hypr/bindings.lua (journal never edits it):
 
 o.bind("SUPER + SHIFT + J", "Journal", { launch = "journal open" })
+o.bind("SUPER + SHIFT + R", "Journal note", "journal add --prompt")
 
-'journal' must be on PATH for the bind to work: run 'journal setup' once.
+'journal' must be on PATH for the binds to work: run 'journal setup' once.
 
-For the bar panel (after 'omarchy plugin enable $(plugin_id)'):
+For the bar panel (after 'omarchy plugin enable $(plugin_id)'). The unbind frees
+the key from the stock Obsidian launcher:
 
-o.bind("SUPER + J", "Journal panel", "omarchy-shell shell toggle $(plugin_id)")
+hl.unbind("SUPER + SHIFT + O")
+o.bind("SUPER + SHIFT + O", "Journal panel", "omarchy-shell shell toggle $(plugin_id)")
 EOF
 }
 
@@ -1438,6 +1492,7 @@ journal $VERSION - local-first Markdown journal with agent-run reviews
   journal open [--template T] [--date YYYY-MM-DD] [--name N] [--detach]   append a section, open editor
   journal edit <date|file> [--detach]                        open existing entry or config file
   journal new T [--name N]                                    alias for open --template T
+  journal add "text" | --prompt                               write a note without the editor
   journal list [--from D] [--to D] [--with NAME] [--template T] [--json]
   journal show <date> [--json]
   journal set-fm <date> <key> <value>                         mood, sleep, private without the editor
@@ -1471,6 +1526,7 @@ main() {
   case "$cmd" in
     open) cmd_open "$@" ;;
     new) cmd_new "$@" ;;
+    add) cmd_add "$@" ;;
     edit) cmd_edit "$@" ;;
     list) cmd_list "$@" ;;
     show) cmd_show "$@" ;;

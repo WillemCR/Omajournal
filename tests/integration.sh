@@ -121,6 +121,8 @@ OMAJOURNAL_AGENT=bad "$J" review --due >/dev/null 2>&1; assert_eq 1 "$?" "--due 
 # --- catch-up without a tty in prompt mode: notifies, never runs a review
 fresh_home
 "$J" config set reviews.catch_up_on_open prompt >/dev/null
+OMAJOURNAL_NOW=2026-08-31T08:00:00+00:00 "$J" open </dev/null >/dev/null 2>&1
+assert_fail grep -q 'catch-up' "$HOME/.local/state/omajournal/log.txt"
 OMAJOURNAL_NOW=2026-09-01T08:00:00+00:00 "$J" open </dev/null >/dev/null 2>&1
 "$J" open </dev/null >/dev/null 2>&1
 assert_fail test -e "$HOME/Journal/reviews"
@@ -170,7 +172,8 @@ fresh_home
 st=$("$J" status --json)
 assert_eq 0 "$(jq '.today.entries' <<<"$st")" "status: empty day has 0 entries"
 assert_eq null "$(jq '.today.file' <<<"$st")" "status: empty day has no file"
-assert_eq '["checkin","weekly"]' "$(jq -c '.due' <<<"$st")" "status: never-run schedules are due"
+assert_eq '[]' "$(jq -c '.due' <<<"$st")" "status: nothing written, nothing due"
+assert_eq 'true false' "$(jq -r '.schedules[0] | "\(.due) \(.reviewable)"' <<<"$st")" "status: never-run schedule is due but has nothing to review"
 assert_eq 0 "$(jq '.streak_days' <<<"$st")" "status: streak 0 on an empty journal"
 "$J" set-fm 2026-09-03 mood 6 >/dev/null
 "$J" set-fm 2026-09-03 sleep 7.5 >/dev/null
@@ -186,6 +189,7 @@ OMAJOURNAL_NOW=2026-09-02T08:00:00+00:00 "$J" open >/dev/null
 "$J" new note >/dev/null
 st=$("$J" status --json)
 assert_eq 1 "$(jq '.today.entries' <<<"$st")" "status: entry count"
+assert_eq '["checkin","weekly"]' "$(jq -c '.due' <<<"$st")" "status: due once there is writing"
 assert_eq 7 "$(jq '.today.mood' <<<"$st")" "status: mood from frontmatter"
 assert_eq 2 "$(jq '.streak_days' <<<"$st")" "status: streak counts consecutive day files"
 assert_eq '[]' "$(jq -c '.running' <<<"$st")" "status: nothing running"
@@ -204,12 +208,28 @@ assert_eq false "$("$J" advisors --json | jq '.[] | select(.id=="coach") | .enab
 "$J" advisors enable coach >/dev/null
 assert_eq true "$("$J" advisors --json | jq '.[] | select(.id=="coach") | .enabled')" "advisors enable"
 "$J" advisors disable nope >/dev/null 2>&1; assert_eq 1 "$?" "advisors disable unknown id"
-printf '\n[agents.slow]\ncommand = "sleep 4; cat {prompt_file} > {output_file}"\n' >>"$HOME/.config/omajournal/config.toml"
-( OMAJOURNAL_AGENT=slow "$J" review weekly --now >/dev/null 2>&1 & ); sleep 0.5
+# Hold the review until assertions finish, even under strace or a busy machine.
+cat >"$HOME/bin/blocking-agent" <<'AGENT'
+#!/bin/bash
+for attempt in {1..600}; do
+  [[ -e "$HOME/release-review" ]] && { cat "$1" >"$2"; exit; }
+  sleep 0.1
+done
+exit 1
+AGENT
+chmod +x "$HOME/bin/blocking-agent"
+printf '\n[agents.slow]\ncommand = "blocking-agent {prompt_file} {output_file}"\n' >>"$HOME/.config/omajournal/config.toml"
+OMAJOURNAL_AGENT=slow "$J" review weekly --now >/dev/null 2>&1 & review_pid=$!
+for attempt in {1..600}; do
+  [[ -s "$HOME/.local/state/omajournal/running/weekly" ]] && break
+  kill -0 "$review_pid" 2>/dev/null || break
+  sleep 0.1
+done
 assert_eq weekly "$("$J" status --json | jq -r '.running[0].schedule')" "status: running marker while the agent works"
 "$J" review weekly --now >/dev/null 2>"$HOME/err"; assert_eq 2 "$?" "concurrent review refused"
 assert_match 'already running' "$(cat "$HOME/err")" "duplicate review explains lock"
-sleep 4
+touch "$HOME/release-review"
+assert_ok wait "$review_pid"
 assert_eq '[]' "$("$J" status --json | jq -c '.running')" "status: marker gone after the run"
 printf '#!/bin/sh\nsleep 1\n' >"$HOME/bin/slow-editor"
 chmod +x "$HOME/bin/slow-editor"
@@ -303,8 +323,73 @@ assert_fail test -e "$HOME/notify.log"
 rm "$HOME/Journal/2026/09/2026-09-03.md"; "$J" config set nudge.enabled false >/dev/null; "$J" nudge
 assert_fail test -e "$HOME/notify.log"
 
+# --- add: one-line capture, no editor
+fresh_home
+f=$("$J" add "bought the" tickets)
+assert_match $'^---\ndate: 2026-09-03\nprivate: false\n---\n\n## 09:15 note\n\nbought the tickets$' "$(cat "$f")" "add writes a note section with the text"
+"$J" add "second thought" >/dev/null
+assert_eq 2 "$("$J" status --json | jq '.today.entries')" "each add is its own entry"
+"$J" add "   " >/dev/null 2>&1; assert_eq 2 "$?" "add refuses blank text"
+"$J" add >/dev/null 2>&1; assert_eq 2 "$?" "add refuses no text"
+fresh_home
+OMAJOURNAL_NO_EDITOR=1 "$J" new note >/dev/null
+"$J" add "fills the waiting section" >/dev/null
+assert_eq 1 "$(grep -c '^## ' "$HOME/Journal/2026/09/2026-09-03.md")" "add reuses an untouched note section"
+assert_eq 1 "$("$J" status --json | jq '.today.entries')" "add into a waiting section counts once"
+printf '#!/bin/sh\nprintf "from the menu"\n' >"$HOME/bin/omarchy-menu-input"; chmod +x "$HOME/bin/omarchy-menu-input"
+assert_match 'Journal/2026/09/2026-09-03\.md$' "$("$J" add --prompt)" "add --prompt prints the file"
+assert_match 'from the menu' "$(cat "$HOME/Journal/2026/09/2026-09-03.md")" "add --prompt writes the typed text"
+assert_match 'Saved to the journal' "$(cat "$HOME/notify.log")" "add --prompt confirms, the hotkey has no terminal"
+printf '#!/bin/sh\nexit 1\n' >"$HOME/bin/omarchy-menu-input"
+before=$(cat "$HOME/Journal/2026/09/2026-09-03.md")
+"$J" add --prompt >/dev/null 2>&1; assert_eq 2 "$?" "cancelling the prompt is a refusal"
+assert_eq "$before" "$(cat "$HOME/Journal/2026/09/2026-09-03.md")" "cancelling the prompt writes nothing"
+
+# --- capture into an editor-saved file without a trailing newline
+fresh_home
+f=$(OMAJOURNAL_NO_EDITOR=1 "$J" new note)
+printf -- '---\ndate: 2026-09-03\nprivate: false\n---\n\n## 09:15 note' >"$f"
+"$J" add "NEWLINE_CAPTURE_MARKER" >/dev/null
+assert_eq 1 "$("$J" status --json | jq '.today.entries')" "capture below an unterminated heading counts as writing"
+assert_eq NEWLINE_CAPTURE_MARKER "$("$J" list --json | jq -r '.[0].body')" "capture preserves the heading and full note body"
+"$J" review checkin --now >/dev/null 2>&1
+assert_eq 0 "$?" "capture below an unterminated heading is reviewable"
+
+# --- literal names render the same way when opening and checking empty templates
+fresh_home
+printf 'With {{name}}:\n' >"$HOME/.config/omajournal/templates/interaction.md"
+OMAJOURNAL_NO_EDITOR=1 "$J" new interaction --name 'R&D' >/dev/null
+assert_eq 0 "$("$J" status --json | jq '.today.entries')" "a rendered ampersand name does not turn an untouched template into writing"
+OMAJOURNAL_NO_EDITOR=1 "$J" new interaction --name 'R&D' >/dev/null
+assert_eq 1 "$(grep -c '^## ' "$HOME/Journal/2026/09/2026-09-03.md")" "reopening the ampersand name reuses its untouched section"
+
+# --- normalized interaction names, including the terminal prompt
+fresh_home
+printf 'With {{name}}:\n' >"$HOME/.config/omajournal/templates/interaction.md"
+OMAJOURNAL_NO_EDITOR=1 "$J" new interaction --name $'  R&D \t' >/dev/null
+OMAJOURNAL_NO_EDITOR=1 "$J" new interaction --name 'R&D ' >/dev/null
+day="$HOME/Journal/2026/09/2026-09-03.md"
+assert_eq '## 09:15 interaction @R&D' "$(grep '^## ' "$day")" "padded names reuse one normalized heading"
+assert_eq 0 "$("$J" status --json | jq '.today.entries')" "padded names leave the template untouched"
+printf ' \tR&D \t\n' | OMAJOURNAL_TEST_JOURNAL="$J" script -qec '"$OMAJOURNAL_TEST_JOURNAL" new interaction --no-editor' /dev/null >/dev/null
+assert_eq 0 "$?" "a padded name is accepted through the terminal prompt"
+assert_eq 1 "$(grep -c '^## ' "$day")" "prompted and explicit names reuse the same section"
+printf 'Written after the interaction.\n' >>"$day"
+assert_eq R\&D "$("$J" list --with 'r&d' --json | jq -r '.[0].with')" "normalized names round-trip through filtering and JSON"
+fresh_home
+for name in $' \t ' $'Alice\nBob' $'Alice\rBob'; do
+  setsid -w "$J" new interaction --name "$name" --no-editor >/dev/null 2>&1
+  assert_eq 1 "$?" "blank or multiline names are rejected before capture"
+done
+printf ' \t\n' | OMAJOURNAL_TEST_JOURNAL="$J" script -qec '"$OMAJOURNAL_TEST_JOURNAL" new interaction --no-editor' /dev/null >/dev/null
+assert_eq 1 "$?" "whitespace-only terminal input is rejected"
+assert_fail test -e "$HOME/Journal/2026/09/2026-09-03.md"
+
 # --- hint
-assert_match 'o\.bind\("SUPER \+ SHIFT \+ J", "Journal", \{ launch = "journal open" \}\)' "$("$J" hint)" "hint prints bind line"
+hint=$("$J" hint)
+assert_match 'o\.bind\("SUPER \+ SHIFT \+ J", "Journal", \{ launch = "journal open" \}\)' "$hint" "hint prints bind line"
+assert_match 'o\.bind\("SUPER \+ SHIFT \+ R", "Journal note", "journal add --prompt"\)' "$hint" "hint prints the note bind"
+assert_match 'hl\.unbind\("SUPER \+ SHIFT \+ O"\)'$'\n''o\.bind\("SUPER \+ SHIFT \+ O", "Journal panel"' "$hint" "hint frees the stock Obsidian key for the panel"
 
 # --- setup writes exactly the documented files and uninstall removes them
 fresh_home

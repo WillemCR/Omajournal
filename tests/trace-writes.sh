@@ -11,9 +11,11 @@ ROOT="$(cd .. && pwd)"; mkdir -p .tmp
 trace=.tmp/strace.log
 strace -f -qq -y -o "$trace" \
   -e trace=open,openat,openat2,creat,mkdir,mkdirat,rename,renameat,renameat2,unlink,unlinkat,rmdir,symlink,symlinkat,link,linkat,chmod,fchmodat,truncate,chdir,fchdir,clone,clone3,fork,vfork \
-  bash ./integration.sh >/dev/null 2>&1
-python3 ./trace-writes.py "$trace" "$PWD" \
-  | grep -Ev "^$ROOT/tests/\.tmp/home\.[^/]+/(\.config/omajournal|\.local/state/omajournal|Journal)(/|$)" \
+  bash ./integration.sh > .tmp/trace-tests.log 2>&1 \
+  || { cat .tmp/trace-tests.log; echo "trace-writes: tracing or integration tests failed; audit incomplete"; exit 1; }
+python3 ./trace-writes.py "$trace" "$PWD" > .tmp/writes.txt \
+  || { echo "trace-writes: parsing failed; audit incomplete"; exit 1; }
+grep -Ev "^$ROOT/tests/\.tmp/home\.[^/]+/(\.config/omajournal|\.local/state/omajournal|Journal)(/|$)" .tmp/writes.txt \
   | grep -Ev "^$ROOT/tests/\.tmp/home\.[^/]+/(\.local/bin|\.config/systemd)(/|$)" \
   | grep -Ev "^$ROOT/tests/\.tmp/home\.[^/]+/\.(config|local|local/state)$" \
   | grep -Ev "^$ROOT/tests/\.tmp/(home\.[^/]+/err|home\.[^/]+|err)$" \
@@ -22,4 +24,4 @@ python3 ./trace-writes.py "$trace" "$PWD" \
 if [[ -s .tmp/outside.txt ]]; then
   echo "trace-writes: writes outside the allowed roots:"; sed 's/^/  /' .tmp/outside.txt; exit 1
 fi
-echo "trace-writes: OK, no writes outside the allowed roots ($(wc -l <"$trace") syscalls traced)"
+echo "trace-writes: OK, no writes outside the allowed roots ($(wc -l <"$trace") trace lines checked)"

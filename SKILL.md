@@ -26,6 +26,7 @@ database. Read this before touching any of them.
 journal open [--template T] [--date YYYY-MM-DD] [--name N]   # append a section, open the editor
 journal edit <date|file> [--detach]                         # edit existing file, no appended section
 journal new T [--name N]                                    # same as open --template T
+journal add "text"                                          # a note entry, no editor; exit 2 when blank
 journal list [--from D] [--to D] [--with NAME] [--template T] [--json]
 journal show <date> [--json]
 journal set-fm <date> <key> <value>                         # mood 1-10, sleep hours, private true/false

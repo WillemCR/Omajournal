@@ -94,6 +94,7 @@ assert_match 'reply in "nl"' "$(cat "$out")" "explicit language"
 mkdir -p "$CONFIG_DIR/templates"
 printf -- '---\ndate: {{date}}\n---\n\nTakeaway:\n' >"$CONFIG_DIR/templates/daily.md"
 printf 'With {{name}} at {{time}} on {{date}}:\n' >"$CONFIG_DIR/templates/talk.md"
+assert_eq 'With R&D \ friends at 09:30 on 2026-09-05:' "$(render_template "$CONFIG_DIR/templates/talk.md" 2026-09-05 09:30 'R&D \ friends')" "template substitution preserves literal name characters"
 d1="$e1d/2026-09-05.md"
 printf -- '---\ndate: 2026-09-05\n---\n\n## 08:00 daily\n\nTakeaway:\n' >"$d1"
 assert_eq "" "$(written_sections "$d1")" "template body alone is untouched"
@@ -121,5 +122,26 @@ printf '**Critic**\nharsh\n**Evidence:**\nquote\n**Summary:**\nsum\n' >"$tmp"
 assert_eq $'harsh\n**Evidence:**\nquote' "$(extract_section "$tmp" Critic 'Critic|Summary')" "bold heading; bold label inside body is not a boundary"
 assert_eq 'sum' "$(extract_section "$tmp" Summary 'Critic|Summary')" "bold heading with colon"
 assert_fail extract_section "$tmp" Evidence 'Critic|Summary'   # bold label that is not an advisor is body text
+
+# --- a failed trace or parser must never report a clean write audit
+audit=$(mktemp -d "$ROOT/tests/.tmp/audit.XXXXXX")
+mkdir -p "$audit/tests" "$audit/bin"
+cp "$ROOT/tests/trace-writes.sh" "$audit/tests/"
+printf '#!/bin/sh\nexit 42\n' >"$audit/bin/strace"; chmod +x "$audit/bin/strace"
+assert_fail env PATH="$audit/bin:$PATH" bash "$audit/tests/trace-writes.sh" >/dev/null
+printf '#!/bin/sh\nexit 0\n' >"$audit/bin/strace"
+printf 'raise SystemExit(42)\n' >"$audit/tests/trace-writes.py"
+assert_fail env PATH="$audit/bin:$PATH" bash "$audit/tests/trace-writes.sh" >/dev/null
+
+cat >"$audit/split.log" <<'TRACE'
+10 chdir("/outside") = 0
+10 clone(child_stack=NULL, flags=SIGCHLD <unfinished ...>
+10 <... clone resumed>) = 11
+11 mkdir("child", 0777 <unfinished ...>
+12 openat(AT_FDCWD, "/outside/failed", O_WRONLY|O_CREAT <unfinished ...>
+11 <... mkdir resumed>) = 0
+12 <... openat resumed>) = -1 EACCES (Permission denied)
+TRACE
+assert_eq /outside/child "$(python3 "$ROOT/tests/trace-writes.py" "$audit/split.log" "$PWD")" "split syscalls preserve writes, inherited cwd and failed-write filtering"
 
 report

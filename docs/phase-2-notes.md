@@ -34,10 +34,27 @@ enabled merely because its shipped schedule is 09:00.
 ## Verification
 
 `tests/run.sh` checks the CLI, file formats and manifest. `bash tests/panel.sh` uses the real
-Quickshell/Omarchy components in a temporary profile on Wayland, exercising capture,
-keyboard controls, errors and review previews. It saves a screenshot in `tests/.tmp/`.
+Quickshell/Omarchy components in a temporary offscreen profile, exercising capture,
+keyboard controls, errors and review previews. The desktop layer-surface window uses a
+test stand-in, so the check cannot take desktop focus and does not cover that window.
+It saves a screenshot in `tests/.tmp/`.
+The panel regression also exercises failed CLI startup followed by successful retry,
+checking that errors remain visible and each process attempt completes exactly once.
 `tests/run.sh --trace` additionally audits filesystem writes. Evaluation-run artifacts under
 `eval/runs/` are excluded from the manifest's source-tree symlink check.
+
+On 2026-11-09, an isolated profile using the real Wayland layer surface passed the
+`r`/`s` view shortcuts and Escape back/close checks. An unlocked follow-up also passed
+mood and sleep keyboard controls, blank-name rejection, named capture, keyboard focus
+across all three monitors, and capture handing off to Omawrite on the isolated file.
+Rapid close/reopen remains intermittent in testing: an eight-open run passed at a
+250 ms settling interval, but another run missed a key. That behavior is not fixed or
+accepted as passing. Separate synthetic review checks confirmed detached completion,
+duplicate locking and persisted failure status without invoking a real journal agent.
+An additional isolated offscreen probe passed 64 close/reopen cycles with 0, 20, 80
+and 250 ms delays, checking both shortcuts and item focus. This does not establish
+native compositor focus: the earlier probe recreated its synthetic keyboard for
+each key, so input delivery still needs to be distinguished from panel behavior.
 
 ## Remaining work
 
