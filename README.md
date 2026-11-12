@@ -1,9 +1,5 @@
 # omajournal
 
-> `bin/journal` is heavily commented on purpose: it doubles as a walkthrough of the
-> design and of the bash idioms it uses. `docs/design-review.md` records the choices that
-> were revisited after the first version and what changed.
-
 A local-first journal for [Omarchy](https://omarchy.org) 4 "Quattro". Plain Markdown, one
 file per day, written in Omawrite, reviewed on a schedule by whatever coding agent you
 already have installed.
@@ -11,6 +7,7 @@ already have installed.
 **Community plugin.** Not affiliated with omacom, 37signals or the Omarchy project.
 
 - One hotkey opens today's file at the right template.
+- A bar panel for quick capture, mood and sleep, review status and reading reviews.
 - Entries are Markdown you can read without this tool. No database, no server, no accounts.
 - "Advisors" are editable prompt files. "Schedules" bundle advisors with a window and a
   cadence. A `systemd --user` timer runs whatever is due at 09:00.
@@ -18,8 +15,9 @@ already have installed.
   other tool is a one-line command template.
 - Optional git: every save is a commit, so you (or an agent) can recover from any mess.
 
-Phase 2 adds a Quickshell bar panel for daily capture, review status and reading.
-See `docs/phase-2-notes.md` for implemented features and remaining work.
+This is an early release (0.2). Bug reports and feedback are welcome in the
+[issues](https://github.com/WillemCR/Omajournal/issues). `docs/phase-2-notes.md` lists what
+the panel does today and what is still to come.
 
 ## Install
 
@@ -27,14 +25,14 @@ Requirements: bash 5, jq, GNU coreutils, util-linux (`setsid`, `flock`), git (on
 (optional), Omawrite (or any editor via `$EDITOR`). All present on a stock Omarchy install.
 
 ```sh
-omarchy plugin add https://github.com/willemcr/omajournal.git
+omarchy plugin add https://github.com/WillemCR/Omajournal.git
 ~/.config/omarchy/plugins/willemcr.omajournal/bin/journal setup
 ```
 
 From a local checkout, `omarchy plugin add /path/to/omajournal` also works (the path must
 be a git repository with at least one commit; Omarchy clones it).
 
-`journal setup` does two things outside the journal's own directories, and says so:
+`journal setup` changes three things outside the journal's own directories, and says so:
 
 - symlinks `~/.local/bin/journal` to the plugin's `bin/journal`;
 - writes `~/.config/systemd/user/omajournal.{service,timer}` and enables the timer
@@ -262,6 +260,10 @@ Your entries in `journal_dir`, your config in `~/.config/omajournal` and the sta
 directory are left alone. Delete them yourself if you want them gone.
 
 ## Development
+
+`bin/journal` is heavily commented on purpose: it doubles as a walkthrough of the design
+and of the bash idioms it uses. `docs/design-review.md` records the choices that were
+revisited after the first version and what changed.
 
 The CLI is a single annotated Bash script (`bin/journal`) plus jq. The spec suggested moving to
 Go or Rust past roughly 600 lines. Bash won because Omarchy installs a plugin with a plain
