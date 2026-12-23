@@ -6,6 +6,13 @@ already have installed.
 
 **Community plugin.** Not affiliated with omacom, 37signals or the Omarchy project.
 
+<p>
+  <img src="docs/images/today.png" width="49%" alt="The Today panel: mood, sleep, three entries, a private-day switch and nine templates">
+  <img src="docs/images/review.png" width="49%" alt="A check-in review by the Coach advisor, read inside the panel">
+</p>
+
+Both screenshots use sample entries and a sample review.
+
 - One hotkey opens today's file at the right template.
 - A bar panel for quick capture, mood and sleep, review status and reading reviews.
 - Entries are Markdown you can read without this tool. No database, no server, no accounts.
